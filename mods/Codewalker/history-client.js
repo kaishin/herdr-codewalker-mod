@@ -1,5 +1,7 @@
 import { parseLog, parseStatus, parseBranches, sameHead } from "./history-model.js";
 
+import { worktreeRoot } from "./git-worktree.js";
+
 const READ = ["--no-optional-locks", "-c", "color.ui=false"];
 export const HISTORY_LIMIT = 1500;
 
@@ -12,7 +14,7 @@ export class HistoryClient {
     let result;
     try { result = await this.execute("git", [...READ, ...args], this.where); }
     catch (error) { throw new Error(`Git history could not finish: ${error.message || error}`); }
-    if (result.code !== 0) throw new Error((result.stderr || result.stdout || `Git exited ${result.code}`).trim().slice(0, 1800));
+    if (result.code !== 0) throw new Error(result.stderr || result.stdout || `Git exited ${result.code}`);
     return result.stdout;
   }
 
@@ -20,7 +22,7 @@ export class HistoryClient {
 
   async snapshot(limit = 150) {
     limit = Math.min(HISTORY_LIMIT, Math.max(150, limit));
-    const root = (await this.git(["rev-parse", "--show-toplevel"])).trim();
+    const root = await worktreeRoot(this.execute, this.where);
     const before = await this.status();
     const [log, branches] = await Promise.all([
       before.head ? this.git(["log", "--topo-order", "--decorate=full", `--max-count=${limit + 1}`, "--format=%H%x1f%P%x1f%an%x1f%at%x1f%D%x1f%s%x00", "--branches", "--remotes", "--tags", "HEAD", "--"]) : "",

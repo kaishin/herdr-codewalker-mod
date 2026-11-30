@@ -29,7 +29,7 @@ async function modules(overrides = {}) {
   const values = {
     "gpui-kit": { View: class {}, div() {}, svg() {}, PathBuilder: {} },
     "gpui-base": { h_flex() {}, v_flex() {}, v_resizable() {}, resizable_panel() {}, Button: {}, Checkbox: {}, InputState: { new: options => new State(options) }, Input: {}, TextareaState: { new: options => new State(options) }, Textarea: {}, TextView: {}, v_virtual_list() {}, Scrollbar: {}, VirtualListScrollHandle: { new: () => ({ scroll_to_item() {} }) } },
-    herdr: { props: () => ({}), spaces: () => [], panes: () => [], focused: () => null, agents: () => [], hc: async () => { throw new Error("Unexpected hc call"); }, run() {}, notify() {}, appHome: () => "/app", home: () => "/home", theme: () => ({}), settings: () => ({}), closeOverlay() {}, layout: () => null, shared: () => undefined, setShared() {}, nextCommand: () => new Promise(() => {}), watchFolder: async () => { throw new Error("No folder watch in tests"); }, exec: async () => { throw new Error("Unexpected helper invocation"); }, ...overrides },
+    herdr: { props: () => ({}), spaces: () => [], panes: () => [], focused: () => null, agents: () => [], hc: async () => { throw new Error("Unexpected hc call"); }, run() {}, notify() {}, appHome: () => "/app", home: () => "/home", theme: () => ({}), settings: () => ({}), openOverlay() {}, closeOverlay() {}, layout: () => null, shared: () => undefined, setShared() {}, nextCommand: () => new Promise(() => {}), watchFolder: async () => { throw new Error("No folder watch in tests"); }, exec: async () => { throw new Error("Unexpected helper invocation"); }, ...overrides },
   };
   async function create(name) {
     if (cache.has(name)) return cache.get(name);
@@ -821,7 +821,7 @@ const unsentThread = (extra = {}) => ({ id: "t1", path: "a.txt", status: "open",
 const agent = (address, extra = {}) => ({ address, pane: `p-${address}`, space: "space-a", tab: "tab-a", tab_name: "1", status: "idle", program: { name: "Agent" }, seq: 1, focused: false, ...extra });
 // hcResult: what `hc send` answers (an Error: exec rejects; a function: awaited per call).
 async function sendSetup({ hcResult, agentsList, deliverFail } = {}) {
-  const calls = { deliver: [], hc: [], run: [], notify: [], options: [] };
+  const calls = { deliver: [], hc: [], run: [], notify: [], notices: [], options: [] };
   const harness = await modules({
     agents: () => agentsList ?? [agent("t7")],
     panes: () => (agentsList ?? [agent("t7")]).map(a => ({ pane: a.pane, cwd: "/checkout" })),
@@ -835,6 +835,7 @@ async function sendSetup({ hcResult, agentsList, deliverFail } = {}) {
     },
     run: (command, args) => calls.run.push([command, args]),
     notify: note => calls.notify.push(note),
+    openOverlay: spec => calls.notices.push(spec),
     client: { deliver: async (_context, ids, state, target) => { calls.deliver.push([state, ids.join(","), target]); if (deliverFail) throw new Error(deliverFail); return { reviewId: "review-a", revision: 9 }; } },
   });
   harness.view.intent = null;
@@ -983,8 +984,11 @@ test("a send shows Sending while hc waits, and an answer after the checkout chan
   view.resetContext();
   answers[1].reject(new Error("hc took longer than 600 s and was stopped"));
   await drain();
-  assert.equal(calls.notify[1].title, "Confirmation missing");
-  assert.match(calls.notify[1].body, /^No confirmation from Agent \(t7\)/);
+  assert.equal(calls.notices[0].kind, "window", "the notice does not take keyboard focus");
+  assert.equal(calls.notices[0].props.errorNotice.title, "Confirmation missing");
+  assert.equal(calls.notices[0].height, undefined, "a short error window uses its content height");
+  assert.equal(calls.notices[0].props.errorNotice.diagnostic, "hc took longer than 600 s and was stopped");
+  assert.match(calls.notices[0].props.errorNotice.message, /^No confirmation from Agent \(t7\)/);
   assert.equal(view.sendNotice, null, "the other checkout's view shows no stale notice");
 });
 
@@ -1525,7 +1529,8 @@ test("PR discovery uses gh's current branch, stays on its machine, and caches mi
   assert.equal(absent.pr, null);
   const before = calls.length;
   await client.current(absent);
-  assert.equal(calls.length, before + 1, "negative cache still verifies the branch, but does not use gh");
+  assert.ok(calls.slice(before).some(call => call.args.includes("symbolic-ref")), "negative cache still verifies the current branch");
+  assert.ok(calls.slice(before).every(call => call.program === "git"), "cached lookup stays local to the checkout and does not use gh");
   ghError = "HTTP 401: Bad credentials";
   await assert.rejects(client.current(absent, true), error => error.problem.kind === "auth");
   branch = null;
@@ -2028,4 +2033,89 @@ test("a remote helper without walkthroughs is refused before it runs", async () 
   const { client, calls } = await remoteClient({ vps: { helper: "/home/vps/.local/share/herdr-codewalker/backend.py", revision: 2 } });
   await assert.rejects(client.walkthrough({ on: "vps", root: "/checkout" }, "w1"), error => error.code === "remote_helper_outdated");
   assert.equal(calls.some(call => call.args.includes("walkthrough")), false);
+});
+
+// Diagnostics may contain several lines, shell metacharacters and indentation.
+// Rendering (or a refresh before the click) must not change what gets copied.
+test("Copy error writes the rendered message verbatim only when clicked", async () => {
+  const { view } = await modules();
+  const text = "  first line\n" + "λ".repeat(2000) + "\n$(echo untouched)\n";
+  const writes = [];
+  view.button = (id, label, click) => ({ id, label, click });
+  view.error = text;
+  const button = view.copyErrorButton("review-error", view.error);
+  view.error = "newer error";
+  assert.deepEqual(writes, []);
+  assert.equal(button.label, "Copy error");
+  button.click({ write_to_clipboard: value => writes.push(value) });
+  assert.deepEqual(writes, [text]);
+  assert.equal(view.error, "newer error");
+});
+
+test("history, PR and malformed helper responses keep long multiline diagnostics", async () => {
+  const message = "  authentication required\n" + "detail\n".repeat(350) + "last line\n";
+  const execute = async () => ({ code: 1, stdout: "", stderr: message });
+  const { view, cx, drain, load } = await modules();
+  view.source = "branch";
+  view.history.client.execute = execute;
+  view.history.refresh(view, cx);
+  await drain();
+  assert.ok(view.history.error.endsWith(message));
+  view.source = "pr";
+  view.pullRequests.client.execute = async (program, args) => program === "git"
+    ? { code: 0, stdout: args.includes("remote") ? "origin\n" : "topic\n" } : execute();
+  view.pullRequests.refresh(view, cx);
+  await drain();
+  assert.match(view.error.summary, /Sign in to GitHub CLI/);
+  assert.ok(!view.error.summary.includes(message), "recognized failures keep concise guidance");
+  view.button = (_id, _label, click) => click;
+  let copied;
+  view.copyErrorButton("review-error", view.error.summary, view.error.diagnostic)({ write_to_clipboard: value => { copied = value; } });
+  assert.equal(copied, `${view.error.summary}\n\n${message}`);
+  const { ReviewClient } = (await load(path.join(root, "mods/Codewalker/client.js"))).namespace;
+  const client = new ReviewClient({ helper: "/helper", execute });
+  await assert.rejects(client.invoke({ root: "/checkout" }, "review", []), err => err.message.endsWith(message));
+  await assert.rejects(client.helperFor({ on: "machine" }), err => err.message.includes(message));
+});
+
+
+test("a folder outside a worktree is empty, recovers on refresh, and does not mask missing folders", async () => {
+  const { view, cx, drain } = await modules();
+  const fail = (code, message, details) => Object.assign(new Error(message), { code, details });
+  let error = fail("not_repository", "folder is not inside a Git worktree", { reason: "not_worktree" });
+  view.client.review = async () => { if (error) throw error; return review(); };
+  view.refresh(cx);
+  await drain();
+  assert.equal(view.outsideWorktree, true);
+  assert.equal(view.error, null);
+  error = null;
+  view.refresh(cx, true);
+  await drain();
+  assert.equal(view.outsideWorktree, false);
+  assert.equal(view.snapshotId, "snapshot-b");
+  error = fail("not_repository", "repository folder does not exist");
+  view.refresh(cx);
+  await drain();
+  assert.equal(view.outsideWorktree, false);
+  assert.equal(view.error, error.message);
+});
+
+test("PR discovery and walkthrough reads use the same no-worktree state", async () => {
+  const { view, cx, drain } = await modules();
+  view.source = "pr";
+  view.pullRequests.client.current = async () => { throw Object.assign(new Error("not a repository"), { code: "not_worktree" }); };
+  view.refresh(cx);
+  await drain();
+  assert.equal(view.outsideWorktree, true);
+  assert.equal(view.error, null);
+  view.pullRequests.client.current = async () => ({ branch: null, pr: null });
+  view.refresh(cx);
+  await drain();
+  assert.equal(view.outsideWorktree, false);
+  view.walkthroughId = "tour";
+  view.client.walkthrough = async () => { throw Object.assign(new Error("folder is not inside a Git worktree"), { code: "not_repository", details: { reason: "not_worktree" } }); };
+  view.refresh(cx);
+  await drain();
+  assert.equal(view.outsideWorktree, true);
+  assert.equal(view.error, null);
 });

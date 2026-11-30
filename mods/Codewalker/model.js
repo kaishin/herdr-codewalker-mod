@@ -96,8 +96,9 @@ export function timestamp(value, now = new Date()) {
 }
 
 export function readableError(error) {
-  if (error?.code === "revision_conflict") return "The discussion changed in another window or agent. Refresh, then retry; your draft is kept.";
-  if (error?.code === "snapshot_conflict") return "The code changed. Refresh and check the selected lines; your draft is kept.";
+  const guidance = error?.code === "revision_conflict" ? "The discussion changed in another window or agent. Refresh, then retry; your draft is kept."
+    : error?.code === "snapshot_conflict" ? "The code changed. Refresh and check the selected lines; your draft is kept." : null;
+  if (guidance) return error.message ? `${guidance}\n${error.message}` : guidance;
   return error?.message ?? String(error);
 }
 

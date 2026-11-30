@@ -123,7 +123,7 @@ export class ReviewClient {
       if (response?.error?.code === "unsupported_python") throw protocolError({ code: "remote_python_unsupported", details: { machine: on }, message: `${response.error.message} (${on} has ${response.error.details?.python ?? "an older version"}).` });
       // A JSON answer that is not a current hello is an older or newer helper.
       if (response) outdated ??= candidate;
-      else if (!/can't open file|No such file/i.test(result.stderr ?? "")) problem ??= (result.stderr ?? "").trim().slice(-300);
+      else if (!/can't open file|No such file/i.test(result.stderr ?? "")) problem ||= result.stderr || result.stdout;
     }
     if (outdated) throw protocolError({ code: "remote_helper_outdated", details: { machine: on, path: outdated, install: this.installCommand(on) },
       message: `The review helper on ${on} (~/${outdated}) is from another Codewalker version. Review does not change it. Put a current helper there from this computer: ${this.installCommand(on)}` });
@@ -180,7 +180,7 @@ export class ReviewClient {
     catch {
       // The helper may have been moved or replaced: look for it again on the next call.
       if (on) { this.helpers.delete(on); this.paths.delete(on); }
-      throw protocolError({ code: "helper_error", message: `The review helper${on ? ` on ${on}` : ""} did not return JSON (exit ${result.code}). ${result.stderr?.slice(0, 500) ?? ""}` });
+      throw protocolError({ code: "helper_error", message: `The review helper${on ? ` on ${on}` : ""} did not return JSON (exit ${result.code}). ${result.stderr || result.stdout || ""}` });
     }
     if (!response.ok) throw protocolError(response.error);
     if (result.code !== 0 || response.protocolVersion !== 1) throw protocolError({ message: "The review helper returned an unsupported response. Check the installed helper version." });

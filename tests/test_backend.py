@@ -544,6 +544,52 @@ class BackendTests(unittest.TestCase):
                        "snapshotId": review["snapshotId"]}, "body": "Second Git line"})
         self.assertEqual(result["thread"]["anchor"]["snippet"], "second")
 
+    def test_context_tags_only_confirmed_non_worktrees(self):
+        base = Path(self.temp.name)
+        folder = base / "outside"
+        folder.mkdir()
+        bare = base / "bare"
+        self.git("init", "--bare", str(bare))
+        damaged = base / "damaged"
+        (damaged / ".git").mkdir(parents=True)
+
+        def error(path, **env):
+            args = [sys.executable, str(HELPER), "--repo", str(path), "context", "--json"]
+            result = subprocess.run(args, capture_output=True, env={**os.environ, **env}, timeout=30)
+            self.assertEqual(result.returncode, 1, result.stdout)
+            return json.loads(result.stdout)["error"]
+
+        for path in (folder, bare):
+            failure = error(path)
+            self.assertEqual(failure["code"], "not_repository")
+            self.assertEqual(failure["details"]["reason"], "not_worktree")
+
+        home = base / "home"
+        home.mkdir()
+        (home / ".gitconfig").write_text("[safe]\n\tbareRepository = explicit\n")
+        for failure, code in ((error(folder / "missing"), "not_repository"),
+                              (error(damaged), "git_error"),
+                              (error(folder, PATH=str(base)), "git_error"),
+                              (error(bare, HOME=str(home)), "git_error")):
+            self.assertEqual(failure["code"], code, failure)
+            self.assertNotEqual(failure.get("details", {}).get("reason"), "not_worktree")
+        folder.chmod(0)
+        try:
+            if not os.access(folder, os.R_OK | os.X_OK):
+                self.assertNotEqual(error(folder).get("details", {}).get("reason"), "not_worktree")
+        finally:
+            folder.chmod(0o700)
+
+    def test_git_failure_keeps_the_full_diagnostic(self):
+        from backend import codewalker
+        git = codewalker.Git(str(self.root))
+        args = ["rev-parse", "missing-" + "x" * 4500]
+        raw = subprocess.run(git.prefix + args, cwd=self.root, env=git.environment(), capture_output=True)
+        self.assertGreater(len(raw.stderr), 1000)
+        with self.assertRaises(codewalker.Failure) as failure:
+            git.run(args)
+        self.assertEqual(failure.exception.message, raw.stderr.decode())
+
     def test_aggregate_budget_releases_bodies_but_retains_stable_evidence_and_warning(self):
         # Exercise the actual hydration boundary with a small configured budget;
         # no fake Git/content provider can accidentally implement the invariant.

@@ -1,6 +1,6 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, v_resizable, resizable_panel, Button, Checkbox, InputState, Input, TextareaState, Textarea, TextView } from "gpui-base";
-import { props, spaces, panes, focused, agents, exec, run, notify, appHome, theme, settings, closeOverlay, nextCommand, watchFolder, layout, shared, setShared } from "herdr";
+import { props, spaces, panes, focused, agents, exec, run, notify, appHome, theme, settings, openOverlay, closeOverlay, nextCommand, watchFolder, layout, shared, setShared } from "herdr";
 import { ReviewClient, HUMAN, machineOf } from "./client.js";
 import { PullRequests } from "./pull-requests.js";
 import { History } from "./history.js";
@@ -56,6 +56,7 @@ const REFUSED = new Map([[3, "not_found"], [4, "machine_unknown"], [6, "invalid_
 // typed stays: a timeout is never proof either way.
 const SEND_TIMEOUT_MS = 600000;
 const SEND_WARN_BYTES = 8192;
+const RECOVER_POST = "An earlier post may have succeeded. Post again to recover its exact saved command.";
 const READY = new Set(["idle", "done"]);
 const within = (folder, root) => folder === root || folder.startsWith(root.endsWith("/") ? root : `${root}/`);
 
@@ -85,10 +86,16 @@ function reviewPanel() {
   return { on: !panel.hidden && body.active === "review" };
 }
 
+// Host toasts cannot contain mod buttons. These errors can outlive the view
+// that raised them; show a non-focusing notice without changing checkouts.
+function showErrorNotice(title, message, diagnostic) {
+  openOverlay({ mod: "Codewalker", kind: "window", width: 400, props: { errorNotice: { title, message, diagnostic } } });
+}
+
 function toggleReviewPanel(on) {
   if (on && panelExpander.state(REVIEW_DOCK).expanded) {
     const error = panelExpander.restore();
-    if (error) { notify({ title: "Could not restore panel", body: error, level: "error" }); return; }
+    if (error) { showErrorNotice("Could not restore panel", error); return; }
   }
   if (on) run("layout.hide", { id: "panel" });
   else { run("layout.select", { stack: "panel-body", child: "review" }); run("layout.show", { id: "panel" }); }
@@ -116,6 +123,7 @@ function reviewButton() {
 export default class Codewalker extends View {
   init(_props, cx) {
     const p = props() ?? {};
+    if (p.errorNotice) { this.errorNotice = p.errorNotice; return; }
     // props {toolbar: true}: only the tab-bar button. The shipped tab bar
     // remembers the side panel per space for the panels in "workspace.panels".
     if (p.toolbar) {
@@ -263,6 +271,18 @@ export default class Codewalker extends View {
       .on_click((_event, cx) => { if (enabled) action(cx); }).child(body);
   }
 
+  // Capture the rendered message, not mutable view state or clipped label text.
+  copyErrorButton(id, summary, diagnostic) {
+    const message = diagnostic ? `${summary}\n\n${diagnostic}` : summary;
+    return this.button(`copy-${id}`, "Copy error", cx => cx.write_to_clipboard(message), { small: true });
+  }
+
+  errorRow(id, message, diagnostic) {
+    return h_flex().flex_none().gap(8).items_center()
+      .child(div().id(`${id}-text`).flex_1().min_w(0).max_h(96).overflow_y_scrollbar().text_color(theme().blocked).child(message))
+      .child(this.copyErrorButton(id, message, diagnostic));
+  }
+
   // Scope and PR tabs use one segmented-control style.
   segments(id, items, selected, action, o = {}) {
     const t = theme();
@@ -328,7 +348,15 @@ export default class Codewalker extends View {
   }
 
   context() {
-    return { root: this.root ?? this.folder, on: this.on, source: this.source, ...(this.source === "pr" ? { prBranch: this.prBranch } : {}), baseRef: this.source === "pr" ? this.prBase : this.base || undefined, commitRef: this.source === "pr" ? this.prHead : this.commitOid ?? this.commitRef, reviewId: this.reviewId, snapshotId: this.snapshotId, revision: this.revision };
+    return { root: this.outsideWorktree ? this.folder : this.root ?? this.folder, on: this.on, source: this.source, ...(this.source === "pr" ? { prBranch: this.prBranch } : {}), baseRef: this.source === "pr" ? this.prBase : this.base || undefined, commitRef: this.source === "pr" ? this.prHead : this.commitOid ?? this.commitRef, reviewId: this.reviewId, snapshotId: this.snapshotId, revision: this.revision };
+  }
+
+  // Remote helpers from before the structured reason used this exact message.
+  classifyReadFailure(error) {
+    this.outsideWorktree = error.code === "not_worktree" || (error.code === "not_repository" &&
+      (error.details?.reason === "not_worktree" || (!error.details?.reason && error.message === "folder is not inside a Git worktree")));
+    if (this.outsideWorktree) this.error = null;
+    return this.outsideWorktree;
   }
 
   isHistory() { return this.source === "branch" || this.source === "commit"; }
@@ -345,6 +373,7 @@ export default class Codewalker extends View {
 
   applyCurrentPullRequest(result, cx, current = () => true) {
     if (this.source !== "pr" || !current() || this.saving || this.leaving || this.sending || this.viewing || this.editing?.saving) return;
+    this.outsideWorktree = false;
     const { branch, pr } = result;
     if (branch === this.prBranch && (pr?.headRefOid ?? null) === this.prHead && (pr?.baseRefOid ?? null) === this.prBase) {
       this.pullRequests.previous = result;
@@ -391,7 +420,7 @@ export default class Codewalker extends View {
         // A read that began before our own write must not roll discussions back. Retry once.
         if (!this.apply(review, want, cx)) next = { ...want, quiet: true, retry: true };
       } catch (error) {
-        if (version === this.contextVersion) this.error = `${this.cachedComparison ? "Showing the last loaded comparison. Refresh before making changes. " : ""}${readableError(error)}`;
+        if (version === this.contextVersion && !this.classifyReadFailure(error)) this.error = `${this.cachedComparison ? "Showing the last loaded comparison. Refresh before making changes. " : ""}${readableError(error)}`;
       }
       finally {
         if (version === this.contextVersion) {
@@ -411,6 +440,7 @@ export default class Codewalker extends View {
     const same = review.reviewId === this.reviewId;
     if (same && !want.retry && Number.isInteger(this.revision) && review.revision < this.revision) return false;
     if (!same || review.snapshotId !== this.snapshotId) this.cache.clear();
+    this.outsideWorktree = false;
     this.comparisons.delete(this.source);
     this.cachedComparison = false;
     this.root = review.root;
@@ -605,7 +635,7 @@ export default class Codewalker extends View {
     if (this.fixed) return;
     const here = location(this.spaceId);
     if (!here || here.key === this.followed) { this.following = null; return; }
-    if (this.root && here.on === this.on && within(here.folder, this.root)) { this.followed = here.key; this.spaceId = here.space; return; }
+    if (!this.outsideWorktree && this.root && here.on === this.on && within(here.folder, this.root)) { this.followed = here.key; this.spaceId = here.space; return; }
     if (this.following === here.key) return;
     this.following = here.key;
     this.withSavedDraft(cx, cx => {
@@ -711,6 +741,7 @@ export default class Codewalker extends View {
 
   resetContext({ keepComparisons = false } = {}) {
     this.contextVersion++;
+    this.outsideWorktree = false;
     if (!keepComparisons) {
       this.comparisons.clear();
       this.prBase = this.prHead = this.prBranch = this.pullRequest = null;
@@ -974,7 +1005,7 @@ export default class Codewalker extends View {
       this.postAttempt = receipt ? { context: receipt.context, intent: this.intent, body: receipt.payload.body, commandId: receipt.commandId } : null;
       this.composer.set_value(draft.body);
       this.open(draft.path, cx);
-      this.draftStatus = receipt ? "An earlier post may have succeeded. Post again to recover its exact saved command." : "Restored local draft";
+      this.draftStatus = receipt ? RECOVER_POST : "Restored local draft";
       this.composer.focus();
       cx.notify();
     });
@@ -1135,9 +1166,9 @@ export default class Codewalker extends View {
     // before hc types, and then gets the text while working.
     const args = ["send", "--json", target.address, text];
     const here = () => version === this.contextVersion;
-    const finish = (state, message) => {
-      if (here()) this.sendNotice = { state, error: message };
-      else notify({ title: state === "refused" ? "Not sent" : "Confirmation missing", body: message, level: "warning" });
+    const finish = (state, message, diagnostic) => {
+      if (here()) this.sendNotice = { state, error: message, diagnostic };
+      else showErrorNotice(state === "refused" ? "Not sent" : "Confirmation missing", message, diagnostic);
     };
     this.sending = true;
     this.sendNotice = { state: "sending", target: target.address, name };
@@ -1155,18 +1186,19 @@ export default class Codewalker extends View {
             return;
           }
           const cause = /took longer than/.test(message) ? `no answer after ${SEND_TIMEOUT_MS / 60000} minutes` : readableError(error);
-          finish("unconfirmed", `No confirmation from ${who}: ${cause}. It may have arrived. Check that chat before you send again.`);
+          finish("unconfirmed", `No confirmation from ${who}: ${cause}. It may have arrived. Check that chat before you send again.`, cause !== message ? message : null);
           return;
         }
         if (result.code !== 0) {
-          const failure = (() => { try { return JSON.parse(result.stderr || result.stdout).error ?? null; } catch { return null; } })();
+          const diagnostic = result.stderr || result.stdout;
+          const failure = (() => { try { return JSON.parse(diagnostic).error ?? null; } catch { return null; } })();
           const reason = failure?.message ?? `hc exited ${result.code}`;
           if (!(failure?.kind && REFUSED.get(result.code) === failure.kind) && !/^nothing was typed/.test(failure?.hint ?? "")) {
-            finish("unconfirmed", `No confirmation from ${who}: ${reason}. It may have arrived. Check that chat before you send again.`);
+            finish("unconfirmed", `No confirmation from ${who}: ${reason}. It may have arrived. Check that chat before you send again.`, diagnostic);
             return;
           }
           try { this.wrote(await this.client.deliver(context, ids, "none", target.address, newId())); } catch { /* Stays uncertain: the person can check. */ }
-          finish("refused", `Not sent to ${who}: ${reason}. Nothing was typed.`);
+          finish("refused", `Not sent to ${who}: ${reason}. Nothing was typed.`, diagnostic);
           return;
         }
         try { this.wrote(await this.client.deliver(context, ids, "sent", target.address, newId())); }
@@ -1284,7 +1316,7 @@ export default class Codewalker extends View {
         if (version !== this.contextVersion || id !== this.walkthroughId) return;
         if (!this.applyWalkthrough(result, retry, cx)) next = { quiet: true, retry: true };
       } catch (error) {
-        if (version === this.contextVersion) this.error = error.code === "not_found" ? "This walkthrough is not in this checkout and branch. It may have been deleted. Go back to Review." : readableError(error);
+        if (version === this.contextVersion && !this.classifyReadFailure(error)) this.error = error.code === "not_found" ? { summary: "This walkthrough is not in this checkout and branch. It may have been deleted. Go back to Review.", diagnostic: error.message } : readableError(error);
       } finally {
         if (version === this.contextVersion) {
           this.reading = false;
@@ -1302,6 +1334,7 @@ export default class Codewalker extends View {
   applyWalkthrough(result, retry, cx) {
     const same = result.reviewId === this.reviewId;
     if (same && !retry && Number.isInteger(this.revision) && result.revision < this.revision) return false;
+    this.outsideWorktree = false;
     const shown = this.walkthrough?.steps[this.step]?.id;
     this.root = result.root;
     this.reviewId = result.reviewId;
@@ -1545,9 +1578,9 @@ export default class Codewalker extends View {
         .when(this.filter === "all" && this.threads.length > 0 && !this.clearAttempt, el => el.child(this.button("clear-history", "Clear history", cx => this.clearHistory(cx),
           { small: true, icon: ICON.trash, enabled: !this.cachedComparison && !this.saving && !this.sending && !this.postAttempt && !this.intent && !this.editing }))))
       .when(Boolean(this.clearAttempt), el => el.child(v_flex().flex_none().px(14).py(10).gap(8).border_b(1).border_color(t.border)
-        .child(div().text_size(12).text_color(t.muted).child(this.clearAttempt?.uncertain
-          ? "Clearing may have succeeded. Retry to recover the original result, not to delete newer discussions."
-          : "Delete every discussion in this checkout and branch, across all comparison scopes? This cannot be undone. Drafts and viewed marks are kept."))
+        .child(this.clearAttempt?.uncertain
+          ? this.errorRow("clear-error", "Clearing may have succeeded. Retry to recover the original result, not to delete newer discussions.").text_size(12)
+          : div().text_size(12).text_color(t.muted).child("Delete every discussion in this checkout and branch, across all comparison scopes? This cannot be undone. Drafts and viewed marks are kept."))
         .child(h_flex().gap(8).items_center()
           .child(this.button("cancel-clear-history", "Cancel", cx => { this.clearAttempt = null; cx.notify(); }, { small: true, enabled: !this.saving }))
           .child(this.button("confirm-clear-history", this.saving ? "Clearing…" : this.clearAttempt?.uncertain ? "Retry clear" : "Delete discussions", cx => this.clearHistory(cx),
@@ -1577,7 +1610,7 @@ export default class Codewalker extends View {
         .child(this.button("close-send", "", cx => { this.mode = this.backMode ?? "files"; cx.notify(); }, { small: true, ghost: true, icon: ICON.x, tooltip: "Back" })))
       .child(v_flex().id("review-send").flex_1().min_h(0).overflow_y_scrollbar().pb(16)
         .when(unclear > 0, el => el.child(v_flex().mx(14).mt(12).p(10).gap(8).rounded(8).border_1().border_color(tint(t.blocked, 0x66)).bg(tint(t.blocked, 0x14))
-          .child(div().text_size(12).text_color(t.blocked).child(`Delivery unconfirmed for ${unclear} ${unclear === 1 ? "discussion" : "discussions"} to ${unconfirmedTargets(this.threads) || "an agent"}. It may have arrived. Check that agent's chat, then choose.`))
+          .child(this.errorRow("delivery-error", `Delivery unconfirmed for ${unclear} ${unclear === 1 ? "discussion" : "discussions"} to ${unconfirmedTargets(this.threads) || "an agent"}. It may have arrived. Check that agent's chat, then choose.`).text_size(12))
           .child(h_flex().gap(6)
             .child(this.button("mark-arrived", "It arrived", cx => this.markArrived(cx), { small: true, icon: ICON.check, enabled: !this.cachedComparison && !this.sending }))
             .child(this.button("send-again", this.sendAgain ? "Included below" : "It is not there · Send again", cx => { this.sendAgain = !this.sendAgain; cx.notify(); }, { small: true, selected: this.sendAgain, enabled: !this.sending })))))
@@ -1604,9 +1637,10 @@ export default class Codewalker extends View {
         .child(div().mx(14).px(10).py(8).rounded(6).bg(t.surface).border_1().border_color(t.border).font_family(settings().font_family).text_size(11).text_color(t.muted)
           .child(text || "Nothing to send.")))
       .child(h_flex().flex_none().px(14).py(10).gap(8).items_center().border_t(1).border_color(t.border)
-        .child(div().flex_1().min_w(0).text_size(11).text_color(this.sendNotice?.error ? t.blocked : t.dim)
-          .child(this.sendNotice?.state === "sending" ? `Sending to ${this.sendNotice.name} (${this.sendNotice.target}). If someone is typing in that terminal, it waits until they stop.`
-            : this.sendNotice?.error ?? (why || "Pastes and submits when the agent is ready. It never answers a prompt, and it waits while someone types there.")))
+        .child(this.sendNotice?.error ? this.errorRow("send-error", this.sendNotice.error, this.sendNotice.diagnostic).flex_1().min_w(0).text_size(11)
+          : div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(this.sendNotice?.state === "sending"
+            ? `Sending to ${this.sendNotice.name} (${this.sendNotice.target}). If someone is typing in that terminal, it waits until they stop.`
+            : why || "Pastes and submits when the agent is ready. It never answers a prompt, and it waits while someone types there."))
         .child(this.button("send-to-agent", this.sending ? "Sending…" : "Send", cx => this.send(cx), { small: true, primary: true, icon: ICON.send, enabled: !this.cachedComparison && !this.sending && ready && items.length > 0 })));
   }
 
@@ -1648,20 +1682,20 @@ export default class Codewalker extends View {
 
   composerView(inline = true) {
     const t = theme(), intent = this.intent, text = Boolean(this.composer.value().trim());
-    const busy = this.saving || this.leaving, failed = this.draftStatus.startsWith("Draft not saved");
+    const busy = this.saving || this.leaving, failed = this.draftStatus.startsWith("Draft not saved") || this.draftStatus === RECOVER_POST;
     return v_flex().id("discussion-composer").ml(inline ? this.cols.inset : 12).mr(this.cols.edge).my(6).rounded(8).border_1().border_color(t.accent).bg(t.surface).overflow_hidden()
       .child(this.cardHeader(t, [
         div().flex_1().min_w(0).truncate().font_semibold().text_size(12).child(intent.walkthroughId ? `Reply · step ${this.step + 1}` : intent.threadId ? `Reply · ${anchorLabel(intent.anchor)}` : `Comment on ${anchorLabel(intent.anchor).replace(/^[A-Z]/, c => c.toLowerCase())}`),
         ...(!intent.walkthroughId && intent.path !== this.file ? [div().flex_none().text_size(11).text_color(t.dim).child(splitPath(intent.path ?? "").name)] : []),
         this.button("close-draft", "", cx => this.closeComposer(cx), { small: true, ghost: true, icon: ICON.x, tooltip: "Close · the draft is kept", enabled: !busy }),
       ]))
-      .when(!intent.threadId && intent.snapshotId !== this.snapshotId, el => el.child(div().px(12).pt(8).text_size(11).text_color(t.blocked)
-        .child("The code changed since this draft began. Choose the lines again before posting; the text is kept.")))
+      .when(!intent.threadId && intent.snapshotId !== this.snapshotId, el => el.child(this.errorRow("draft-anchor-error", "The code changed since this draft began. Choose the lines again before posting; the text is kept.").px(12).pt(8).text_size(11)))
       .child(div().mx(12).mt(10).h(96).px(10).py(8).rounded(6).bg(t.background).border_1().border_color(t.input).cursor_text().on_mouse_down("left", stop)
         .child(Textarea.new(this.composer).size_full().text_size(12).text_color(t.foreground).disabled(busy || Boolean(this.postAttempt))))
+      .when(failed, el => el.child(this.errorRow("draft-error", this.draftStatus).px(12).pt(8).text_size(11)))
       .child(h_flex().px(12).py(10).gap(8).items_center()
         .child(this.askReplyBox(busy))
-        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(failed ? t.blocked : t.dim).child(this.draftStatus || (this.width >= COMPACT_W ? "⌘/Ctrl+Enter posts · Esc keeps the draft" : "")))
+        .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(failed ? "" : this.draftStatus || (this.width >= COMPACT_W ? "⌘/Ctrl+Enter posts · Esc keeps the draft" : "")))
         .when(text && !this.postAttempt, el => el.child(this.button("discard-draft", "Discard", cx => this.discard(cx), { small: true, ghost: true, enabled: !busy })))
         .child(this.button("post-discussion", this.saving ? "Posting…" : this.postAttempt ? "Retry post" : intent.threadId ? "Reply" : "Comment", cx => this.submit(cx), { small: true, primary: true, enabled: !busy && text })));
   }
@@ -1785,7 +1819,7 @@ export default class Codewalker extends View {
         .child(svg(ICON["book-open"]).size(13).flex_none().text_color(t.muted))
         .child(div().min_w(0).truncate().font_semibold().text_size(12).child(this.walkthrough?.title ?? "Walkthrough")))
       .child(this.button("refresh", "", cx => this.refresh(cx), { icon: ICON.refresh, tooltip: this.loading ? "Refreshing…" : "Refresh", enabled: !this.loading && !this.saving }))
-      .when(this.mode === "send" || sendable(this.visibleThreads()).length > 0 || uncertainCount(this.threads) > 0, el => el.child(this.sendButton()))
+      .when(!this.outsideWorktree && (this.mode === "send" || sendable(this.visibleThreads()).length > 0 || uncertainCount(this.threads) > 0), el => el.child(this.sendButton()))
       .when(Boolean(props()?.overlay), el => el.child(this.button("close-review", "", cx => this.withSavedDraft(cx, cx => closeOverlay(props().overlay)), { icon: ICON.x, tooltip: "Close · drafts are kept", enabled: !this.saving })))
       .when(Boolean(expansion?.supported), el => el.child(this.button("expand-review", "", cx => this.toggleExpansion(cx), {
         icon: ICON[expansion.expanded ? "minimize-2" : "maximize-2"], tooltip: expandLabel, selected: expansion.expanded,
@@ -1794,6 +1828,10 @@ export default class Codewalker extends View {
   }
 
   render(cx) {
+    if (this.errorNotice) return v_flex().w_full().flex_none().p(12).gap(6).text_size(12).bg(theme().surface).text_color(theme().foreground)
+      .child(div().font_semibold().child(this.errorNotice.title))
+      .child(this.errorRow("notice-error", this.errorNotice.message, this.errorNotice.diagnostic)
+        .child(this.button("dismiss-notice", "Dismiss", () => closeOverlay(props().overlay), { small: true })));
     if (this.launcher) return div();
     if (this.toolbar || (!this.framed && !props()?.overlay)) this.reconcileExpansion(cx);
     if (this.toolbar) return reviewButton();
@@ -1859,7 +1897,7 @@ export default class Codewalker extends View {
     const awaiting = shownThreads.filter(thread => thread.awaitingReply).length;
     const walking = Boolean(this.walkthroughId), openWalkthroughs = this.walkthroughs.filter(item => item.status !== "archived").length;
 
-    const root = this.root ?? this.folder;
+    const root = this.outsideWorktree ? this.folder : this.root ?? this.folder;
     const { name: fileName, dir: fileDir } = splitPath(selected ?? "");
     // Initial stacked split: content-sized files, capped at about a third of the height.
     // Native panel state keeps the user's dragged sizes across refreshes and scopes.
@@ -1940,7 +1978,7 @@ export default class Codewalker extends View {
       .on_mouse_down("left", stop)
       .on_mouse_up("left", (_event, cx) => this.release(cx))
       .on_key_down((event, cx) => {
-        if (this.history.onKey(this, event, cx)) { cx.stop_propagation(); return; }
+        if (!this.outsideWorktree && this.history.onKey(this, event, cx)) { cx.stop_propagation(); return; }
         if (walking && this.walkthrough && this.mode !== "send" && !this.intent && !this.editing && !this.drag && ["left", "right"].includes(event.key)) {
           this.goStep(this.step + (event.key === "right" ? 1 : -1), cx);
           cx.stop_propagation();
@@ -1963,25 +2001,25 @@ export default class Codewalker extends View {
         .child(this.segments("scope", [["uncommitted", "Uncommitted"], ["history", "History"], ["pr", "Pull request"]], this.isHistory() ? "history" : this.source, (source, cx) => {
           if (source === "history") this.applyHistory(cx);
           else this.applySource(source, cx);
-        }, { compact, disabled: this.saving || this.leaving, label: (_source, label) => `Compare ${label.toLowerCase()} changes`,
+        }, { compact, disabled: this.outsideWorktree || this.saving || this.leaving, label: (_source, label) => `Compare ${label.toLowerCase()} changes`,
           tooltip: source => source === "history" ? "Choose a branch or commit · no checkout; manual refs are also available"
             : source === "pr" ? "Merge base → selected PR head · no working-tree changes"
             : "HEAD → working tree · staged, unstaged and untracked files" }))
         .child(div().flex_1())
         .child(this.button("refresh", "", cx => this.refresh(cx), { icon: ICON.refresh, tooltip: this.loading ? "Refreshing…" : this.source === "pr" ? "Refresh the current branch’s PR and compare its latest head" : "Refresh", enabled: !this.loading && !this.pullRequests.loading && !this.history.loading && !this.saving }))
         .child(this.button("toggle-discussions", !compact && openCount ? String(openCount) : "", cx => { this.mode = this.mode === "discussions" ? "files" : "discussions"; cx.notify(); },
-          { icon: ICON.message, selected: this.mode === "discussions", label: "Discussions", tooltip: this.mode === "discussions" ? "Back to changed files" : `${this.filter === "all" ? "All" : "Active"} discussions · ${openCount} open` }))
-        .when(this.walkthroughs.length > 0 || this.mode === "walkthroughs", el => el.child(this.button("toggle-walkthroughs", !compact && openWalkthroughs ? String(openWalkthroughs) : "", cx => { this.mode = this.mode === "walkthroughs" ? "files" : "walkthroughs"; cx.notify(); },
+          { icon: ICON.message, enabled: !this.outsideWorktree, selected: this.mode === "discussions", label: "Discussions", tooltip: this.mode === "discussions" ? "Back to changed files" : `${this.filter === "all" ? "All" : "Active"} discussions · ${openCount} open` }))
+        .when(!this.outsideWorktree && (this.walkthroughs.length > 0 || this.mode === "walkthroughs"), el => el.child(this.button("toggle-walkthroughs", !compact && openWalkthroughs ? String(openWalkthroughs) : "", cx => { this.mode = this.mode === "walkthroughs" ? "files" : "walkthroughs"; cx.notify(); },
           { icon: ICON["book-open"], selected: this.mode === "walkthroughs", label: "Walkthroughs", tooltip: this.mode === "walkthroughs" ? "Back to changed files" : `Walkthroughs by agents · ${openWalkthroughs} open` })))
         .child(this.button("choose-checkout", "", cx => { this.editRoot = !this.editRoot; if (this.editRoot) this.rootInput.focus(); cx.notify(); }, { icon: ICON.folder, tooltip: `${this.on ? `${this.on}: ` : ""}${root || "No checkout"}${this.branch ? ` (${this.branch})` : ""} · Change folder`, selected: this.editRoot, enabled: !this.saving, label: "Change folder" }))
-        .when(this.mode === "send" || sendable(this.visibleThreads()).length > 0 || uncertainCount(this.threads) > 0, el => el.child(this.sendButton()))
+        .when(!this.outsideWorktree && (this.mode === "send" || sendable(this.visibleThreads()).length > 0 || uncertainCount(this.threads) > 0), el => el.child(this.sendButton()))
         .when(Boolean(props()?.overlay), el => el.child(this.button("close-review", "", cx => this.withSavedDraft(cx, cx => closeOverlay(props().overlay)), { icon: ICON.x, tooltip: "Close Review · drafts are kept", enabled: !this.saving })))
         .when(Boolean(expansion?.supported), el => el.child(this.button("expand-review", "", cx => this.toggleExpansion(cx), {
           icon: ICON[expansion.expanded ? "minimize-2" : "maximize-2"], tooltip: expandLabel, selected: expansion.expanded,
           enabled: !expansion.restoring && expansion.reason !== "at-max",
         })))))
-      .when(!walking && this.isHistory(), el => el.child(this.history.controls(this)))
-      .when(!walking && this.source === "pr" && Boolean(this.pullRequest), el => el.child(h_flex().id("pr-tabs").min_h(40).flex_none().px(compact ? 10 : 14).py(7).gap(compact ? 4 : 6).flex_wrap().items_center().border_b(1).border_color(t.border)
+      .when(!this.outsideWorktree && !walking && this.isHistory(), el => el.child(this.history.controls(this)))
+      .when(!this.outsideWorktree && !walking && this.source === "pr" && Boolean(this.pullRequest), el => el.child(h_flex().id("pr-tabs").min_h(40).flex_none().px(compact ? 10 : 14).py(7).gap(compact ? 4 : 6).flex_wrap().items_center().border_b(1).border_color(t.border)
         .child(this.segments("pr-tab", [["description", "Description"], ["changes", "Changes"]], this.mode === "files" ? this.prTab : "changes", (tab, cx) => this.setPRTab(tab, cx), {
           compact, disabled: this.saving || this.leaving || this.editing?.saving === true,
           label: (_tab, label) => `Show pull request ${label.toLowerCase()}`,
@@ -1993,24 +2031,24 @@ export default class Codewalker extends View {
           cx.write_to_clipboard(`git -C ${quote(this.folder)} fetch --no-tags -- ${quote(url)} ${quote(this.prBase)} ${quote(this.prHead)}`);
         }, { small: true, tooltip: "Copy a command to fetch the pinned PR commits on the checkout's machine. Codewalker does not run it." })))))
       // Folder entry: on request, or until a checkout loads.
-      .when(!walking && (this.editRoot || (!this.folder || (this.source !== "pr" && !this.root && !this.reading))), el => el.child(h_flex().flex_none().px(14).py(8).gap(8).items_center().border_b(1).border_color(t.border)
+      .when(!walking && (this.editRoot || this.outsideWorktree || !this.folder || (this.source !== "pr" && !this.root && !this.reading)), el => el.child(h_flex().flex_none().px(14).py(8).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).h(26).px(8).rounded(6).bg(t.background).border_1().border_color(t.input).cursor_text().on_mouse_down("left", stop)
           .child(Input.new(this.rootInput).h_full().text_size(12).text_color(t.foreground)))
         .when(this.editRoot && Boolean(this.root), el => el.child(this.button("cancel-root", "Cancel", cx => { this.editRoot = false; cx.notify(); }, { ghost: true })))
         .child(this.button("pin-root", "Open", cx => this.changeRoot(cx), { primary: true, enabled: !this.saving && Boolean(this.rootInput.value().trim()) }))))
-      .when(Boolean(this.error), el => el.child(h_flex().id("review-error").flex_none().px(14).py(7).gap(8).items_center().bg(tint(t.blocked, 0x1a)).border_b(1).border_color(t.border)
-        .child(div().flex_1().min_w(0).text_size(12).text_color(t.blocked).child(this.error))
+      .when(Boolean(this.error), el => el.child(this.errorRow("review-error", this.error.summary ?? this.error, this.error.diagnostic).id("review-error").px(14).py(7).text_size(12).bg(tint(t.blocked, 0x1a)).border_b(1).border_color(t.border)
         .child(this.button("dismiss-error", "", cx => { this.error = null; cx.notify(); }, { small: true, ghost: true, icon: ICON.x, tooltip: "Dismiss" }))))
-      .when(Boolean(this.postNotice), el => el.child(div().flex_none().px(14).py(7).text_size(11).text_color(t.blocked).border_b(1).border_color(t.border).child(this.postNotice)))
-      .when(Boolean(this.note), el => el.child(div().flex_none().px(14).py(6).text_size(11).text_color(t.muted).border_b(1).border_color(t.border).child(this.note)))
+      .when(Boolean(this.postNotice), el => el.child(this.errorRow("post-error", this.postNotice).px(14).py(7).text_size(11).border_b(1).border_color(t.border)))
+      .when(!this.outsideWorktree && Boolean(this.note), el => el.child(div().flex_none().px(14).py(6).text_size(11).text_color(t.muted).border_b(1).border_color(t.border).child(this.note)))
       // Side by side: h_flex centers by default, so stretch both columns or their scroll regions
       // collapse. Stacked: a native divider resizes files and diff without remounting editors.
-      .child(walking ? (this.mode === "send" ? this.sendView() : walkthroughBody(this, { wide, compact }, cx))
+      .child(this.outsideWorktree ? this.emptyState("No Git worktree", walking ? "Go back to Review to choose a checkout." : "Open a folder in a Git checkout to review its changes.").flex_1()
+        : walking ? (this.mode === "send" ? this.sendView() : walkthroughBody(this, { wide, compact }, cx))
         : this.source === "pr" && !this.pullRequest ? this.prEmptyView() : this.mode === "send" ? this.sendView() : this.mode === "discussions" ? this.discussionsView(cx) : this.mode === "walkthroughs" ? walkthroughList(this) : this.source === "pr" && this.prTab === "description" ? this.pullRequests.description(this, this.pullRequest)
         : reviewBody)
       .child(h_flex().h(26).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border).text_size(11)
-        .child(div().size(6).flex_none().rounded_full().bg(this.error || this.history.error && this.isHistory() ? t.blocked : this.reading || this.pullRequests.loading || this.history.loading ? t.working : t.idle))
-        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(walking ? (!this.walkthrough ? (this.on ? `${this.on} · Walkthrough` : "Walkthrough")
+        .child(div().size(6).flex_none().rounded_full().bg(this.error || !this.outsideWorktree && this.history.error && this.isHistory() ? t.blocked : this.reading || this.pullRequests.loading || this.history.loading ? t.working : t.idle))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(this.outsideWorktree ? "" : walking ? (!this.walkthrough ? (this.on ? `${this.on} · Walkthrough` : "Walkthrough")
             : [...(this.on ? [this.on] : []), `Step ${this.step + 1} of ${this.walkthrough.steps.length}`, `${openCount} open`, ...(awaiting ? [`${awaiting} awaiting reply`] : [])].join(" · "))
           : this.source === "pr" && !this.pullRequest ? "" : !this.reviewId ? (this.on ? `${this.on} · Not connected` : "Not connected")
           : [...(this.on ? [this.on] : []), `${this.files.length} ${this.files.length === 1 ? "file" : "files"}`, `${openCount} open`, ...(awaiting ? [`${awaiting} awaiting reply`] : []), ...(draftCount ? [`${draftCount} ${draftCount === 1 ? "draft" : "drafts"}`] : [])].join(" · "))));

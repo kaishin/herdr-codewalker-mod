@@ -1,5 +1,7 @@
 import { PR_FIELDS, slimPR, imagesAsText, prLocation, prProblem } from "./pr-model.js";
 
+import { worktreeRoot } from "./git-worktree.js";
+
 // Read-only GitHub access, on the checkout's machine. Never checks out or fetches.
 export class PullRequestClient {
   constructor(execute, where) { this.execute = execute; this.where = { ...where }; }
@@ -8,7 +10,7 @@ export class PullRequestClient {
     let result;
     try { result = await this.execute(program, args, this.where); }
     catch (error) { throw new Error(`${program} could not finish: ${error.message || error}`); }
-    if (result.code !== 0) throw new Error((result.stderr || result.stdout || `${program} exited ${result.code}`).trim().slice(0, 1800));
+    if (result.code !== 0) throw new Error(result.stderr || result.stdout || `${program} exited ${result.code}`);
     return result.stdout;
   }
 
@@ -16,11 +18,13 @@ export class PullRequestClient {
     // Detached HEAD has no current branch and therefore no current PR.
     const result = await this.execute("git", ["--no-optional-locks", "symbolic-ref", "--quiet", "--short", "HEAD"], this.where);
     if (result.code === 1) return null;
-    if (result.code !== 0) throw new Error((result.stderr || "Cannot read the current branch.").trim());
+    if (result.code !== 0) throw new Error(result.stderr || "Cannot read the current branch.");
     return result.stdout.trim();
   }
 
   async current(previous, refresh = false) {
+    // symbolic-ref also succeeds in a bare repo, including one with no commits.
+    await worktreeRoot(this.execute, this.where);
     const branch = await this.branch();
     if (!branch) return { branch, pr: null };
     // Check the branch on watch/timer events; network reads only on entry,

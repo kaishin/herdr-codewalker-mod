@@ -31,8 +31,10 @@ export class PullRequests {
         host.applyCurrentPullRequest(result, cx, () => this.token === token);
       } catch (error) {
         if (this.token === token) {
+          if (host.classifyReadFailure(error)) { this.previous = null; return; }
           const p = error.problem;
-          host.error = p ? [p.title, p.detail, p.command, p.raw].filter(Boolean).join(" · ") : error.message;
+          const summary = p ? [p.title, p.detail, p.command, p.raw].filter(Boolean).join(" · ") : error.message;
+          host.error = p?.kind && !p.raw ? { summary, diagnostic: error.message } : summary;
         }
       } finally {
         if (this.token === token) this.loading = false;

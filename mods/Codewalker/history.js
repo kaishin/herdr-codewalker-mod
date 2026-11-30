@@ -61,7 +61,7 @@ export class History {
         this.data = data;
         this.graph = layoutLanes(data.commits);
         this.error = null;
-      } catch (error) { if (this.token === token) this.error = `Cannot load history. Refresh to retry. ${error.message}`; }
+      } catch (error) { if (this.token === token) this.error = error.code === "not_worktree" ? null : `Cannot load history. Refresh to retry. ${error.message}`; }
       finally { if (this.token === token) this.loading = false; cx.notify(); }
     });
     cx.notify();
@@ -197,7 +197,7 @@ export class History {
     const t = theme(), data = this.data, graph = this.graph, commits = data?.commits || [], branches = this.branches();
     const graphWidth = Math.max(13, FIRST * 2 + ((graph?.width || 1) - 1) * LANE);
     return v_flex().id("review-history-tree").size_full().min_w(0).min_h(0)
-      .when(Boolean(this.error), el => el.child(div().flex_none().px(14).py(8).text_size(12).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.error), el => el.child(host.errorRow("history-error", this.error).px(14).py(8).text_size(12)))
       .when(this.picking && branches.length > 0, el => el.child(this.list(host, "branches", branches, branch => {
         const current = !branch.remote && branch.name === data.branch, selected = refLabel(host.base) === branch.name || this.cursor === branch.ref;
         return div().id(`history-branch-${branch.ref}`).flex().items_center().w_full().h(ROW).px(14).text_color(t.foreground).bg(selected ? t.selected : "#00000000")

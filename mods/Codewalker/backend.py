@@ -113,6 +113,30 @@ def actor_data(value):
             "name": text(value["name"], "actor.name", 128)}
 
 
+def outside_worktree(folder, diagnostic):
+    # Only for a failed rev-parse --show-toplevel in the C locale. Git can
+    # also report "not a git repository" for damaged or unreadable metadata.
+    if not os.access(folder, os.R_OK | os.X_OK):
+        return False
+    if diagnostic == "fatal: this operation must be run in a work tree":
+        return True
+    if diagnostic != "fatal: not a git repository (or any of the parent directories): .git" and not re.fullmatch(
+            r"fatal: not a git repository \(or any parent up to mount point [^\n]+\)\n"
+            r"Stopping at filesystem boundary \(GIT_DISCOVERY_ACROSS_FILESYSTEM not set\)\.", diagnostic):
+        return False
+    for directory in (folder, *folder.parents):
+        try:
+            (directory / ".git").lstat()
+        except FileNotFoundError:
+            if os.path.ismount(directory):
+                break
+        except OSError:
+            return False
+        else:
+            return False
+    return True
+
+
 class Git:
     PREFIX = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false",
               "-c", "diff.autoRefreshIndex=false", "-c", "core.hooksPath=/dev/null",
@@ -131,9 +155,12 @@ class Git:
         self.root = path
         self.reader = None
         self.prefix = list(self.PREFIX)
-        out = self.run(["rev-parse", "--show-toplevel"], check=False)
+        out = self.run(["rev-parse", "--show-toplevel"], allow_exit=(128,))
         if out.returncode:
-            fail("not_repository", "folder is not inside a Git worktree")
+            diagnostic = out.stderr.decode("utf-8", "replace")
+            if outside_worktree(path, diagnostic.rstrip("\r\n")):
+                fail("not_repository", "folder is not inside a Git worktree", reason="not_worktree")
+            fail("git_error", diagnostic or "Git failed")
         self.root = Path(os.fsdecode(out.stdout).removesuffix("\n")).resolve()
         self.git_dir = os.fsdecode(self.run(["rev-parse", "--absolute-git-dir"]).stdout).removesuffix("\n")
         # Git diff can invoke clean/filter-process drivers even with no-textconv.
@@ -157,24 +184,24 @@ class Git:
         env.update({"GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"})
         return env
 
-    def run(self, args, check=True):
+    def run(self, args, check=True, allow_exit=()):
         env = self.environment()
         try:
             with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
                 process = subprocess.run(self.prefix + args, cwd=self.root, env=env,
                                          stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr, timeout=20)
-                if stdout.tell() > MAX_OUTPUT:
+                if stdout.tell() > MAX_OUTPUT or (check and process.returncode and stderr.tell() > MAX_OUTPUT):
                     fail("too_large", "Git output exceeds review limit")
                 stdout.seek(0)
                 stderr.seek(0)
                 result = subprocess.CompletedProcess(process.args, process.returncode,
-                                                     stdout.read(MAX_OUTPUT + 1), stderr.read(4096))
+                                                     stdout.read(MAX_OUTPUT + 1), stderr.read(MAX_OUTPUT if check and process.returncode else 4096))
         except (OSError, subprocess.TimeoutExpired) as exc:
             fail("git_error", f"Git unavailable or timed out: {exc}")
         if len(result.stdout) > MAX_OUTPUT:
             fail("too_large", "Git output exceeds review limit")
-        if check and result.returncode:
-            fail("git_error", result.stderr.decode("utf-8", "replace").strip()[:1000] or "Git failed")
+        if check and result.returncode and result.returncode not in allow_exit:
+            fail("git_error", result.stderr.decode("utf-8", "replace") or "Git failed")
         return result
 
     def line(self, args, optional=False):

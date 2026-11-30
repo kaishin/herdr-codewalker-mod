@@ -182,8 +182,9 @@ def main():
     with tempfile.TemporaryDirectory(prefix="codewalker-native-fixture-") as temp:
         destination = Path(temp).resolve() / "mod"
         destination.mkdir()
-        for name in ("main.js", "client.js", "model.js", "dock-expand.js", "pr-model.js", "pr-client.js", "pull-requests.js", "history.js", "history-client.js", "history-model.js", "lanes.js", "highlight.js", "walkthrough.js", "walkthrough-model.js", "mod.json", "review.svg"):
-            shutil.copy2(ROOT / "mods/Codewalker" / name, destination / ("view.js" if name == "main.js" else name))
+        source = ROOT / "mods/Codewalker"
+        for path in (*source.glob("*.js"), source / "mod.json", source / "review.svg"):
+            shutil.copy2(path, destination / ("view.js" if path.name == "main.js" else path.name))
         shutil.copytree(ROOT / "mods/Codewalker/icons", destination / "icons")
         # Settled; a file switch in progress (the shown diff stays, dimmed); a
         # hovered row while a new two-line comment is open; docked at the
@@ -225,7 +226,8 @@ def main():
         for pending, extra in (("null", tree), ("null", picker), ("null", tree_wide), ("null", tree_error), ("null", pr), ("null", pr_description), ("null", pr_description_wide), ("null", no_pr), ("null", detached), ("null", pr_loading), ("null", pr_error), ("null", expandable), ("null", expanded), ("null", cached), ("null", ""), ('"src/other.py"', ""), ("null", hover), ("null", docked), ("null", listing), ("null", history), ("null", clearing), ("null", uncertain), ("null", editing), ("null", deleting), ("null", sending), ("null", viewed), ("null", hidden), ("null", branch), ("null", commit), ("null", remote), ("null", unfolded), ("null", inside), ("null", crowded)):
             (destination / "main.js").write_text(FIXTURE.replace("PENDING", pending).replace("EXTRA", extra))
             result = subprocess.run(["herdr-app", "check", str(destination), "--print-spec"],
-                                    check=True, capture_output=True, text=True)
+                                    capture_output=True, text=True)
+            assert result.returncode == 0, (extra, result.stderr)
             spec = result.stdout
             narrow = extra in (tree, picker, tree_error, pr, expandable, docked, viewed, hidden, branch, commit, cached, remote, unfolded, inside, crowded)
             if extra in (no_pr, detached, pr_loading, pr_error):
@@ -377,6 +379,34 @@ def main():
                 assert all(f"icons/{name}.svg" in spec for name in ("reply", "pencil", "trash")), "Reply, Edit and Delete show their icons"
             assert "WARN" not in warnings(result.stderr), result.stderr
             print(warnings(result.stderr).strip())
+        # Render concurrent errors with their own copy controls. Existing recovery
+        # actions must stay available, even in a narrow panel.
+        stale = hover + ' this.intent.snapshotId = "old"; this.draftStatus = "Draft not saved: disk full";'
+        send_error = sending + ' this.sendNotice = {error:"Send refused"}; this.threads[0].messages[0].delivery = {state:"uncertain", target:"t1"};'
+        lookup_error = 'this.error = "Cannot read the checkout";'
+        no_worktree = tree_error + " this.outsideWorktree = true;"
+        error_scenes = [
+            (no_worktree, ["choose-checkout", "refresh"]),
+            (pr + lookup_error, ["copy-review-error", "dismiss-error", "pr-fetch-command"]),
+            (tree_error, ["copy-history-error", "history-edit-base"]),
+            (stale + ' this.postNotice = "Retry draft cleanup failed";', ["copy-post-error", "copy-draft-error", "copy-draft-anchor-error", "discard-draft", "post-discussion"]),
+            (send_error, ["copy-delivery-error", "copy-send-error", "send-to-agent", "mark-arrived", "send-again"]),
+            (uncertain, ["copy-clear-error", "confirm-clear-history", "cancel-clear-history"]),
+            ('this.errorNotice = {title:"Could not restore panel", message:"Restore failed"};', ["copy-notice-error", "dismiss-notice"]),
+            (WALK + lookup_error, ["copy-review-error", "dismiss-error", "walkthrough-back"]),
+            (sending, []),
+        ]
+        for extra, buttons in error_scenes:
+            (destination / "main.js").write_text(FIXTURE.replace("PENDING", "null").replace("EXTRA", extra))
+            result = subprocess.run(["herdr-app", "check", str(destination), "--print-spec"], capture_output=True, text=True)
+            assert result.returncode == 0, (buttons, result.stderr)
+            assert "WARN" not in warnings(result.stderr), result.stderr
+            if extra == no_worktree:
+                assert 'text "No Git worktree"' in result.stdout
+                assert '"review-changed-paths"' not in result.stdout and '"review-history-tree"' not in result.stdout
+            for button in buttons:
+                assert f'Button "{button}"' in result.stdout, button
+            assert result.stdout.count('text "Copy error"') == sum(b.startswith("copy-") for b in buttons)
         # Walkthroughs: the pane an agent opens, and Review's list of them.
         walk = WALK
         scenes = {

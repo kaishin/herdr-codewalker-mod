@@ -25,7 +25,7 @@ export function reviewLabel(pr) {
 }
 
 export function prProblem(message, remotes, machine) {
-  const text = String(message || "").trim(), where = machine ? `on ${machine}` : "on this computer";
+  const text = String(message || ""), where = machine ? `on ${machine}` : "on this computer";
   if (!remotes?.length || /no git remotes found/i.test(text)) return { kind: "no-remote", title: "This checkout has no remote", detail: "Pull requests come from GitHub. Add a GitHub remote, then refresh.", command: "git remote add origin <GitHub URL>", copy: "git remote add origin " };
   if (/none of the git remotes|known GitHub host/i.test(text)) return { kind: "not-github", title: "No GitHub remote", detail: `Remotes: ${remotes.join(", ")}. None points to GitHub, so there are no pull requests to show.` };
   if (/set-default|determine base repo|multiple remotes/i.test(text)) return { kind: "no-default", title: "Choose the repository for pull requests", detail: "This checkout has more than one GitHub remote. Set a default, then retry.", command: "gh repo set-default", retry: true };
