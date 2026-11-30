@@ -1865,7 +1865,7 @@ export default class Codewalker extends View {
     // Native panel state keeps the user's dragged sizes across refreshes and scopes.
     const historyControl = hiddenCount > 0 || (this.filter === "all" && this.threads.length > 0);
     const listRows = Math.max(1, shownFiles.length + retainedPaths.length + draftCount) + (retainedPaths.length ? 1.25 : 0) + (draftCount ? 1.25 : 0) + (historyControl ? 1 : 0);
-    const listH = Math.round(Math.min(78 + listRows * 29, this.isHistory() && this.history.tree ? 140 : Math.max(120, this.height * 0.34)));
+    const listH = Math.round(Math.min(2 * (78 + listRows * 29), this.isHistory() && this.history.tree ? 280 : Math.max(240, this.height * 0.34)));
 
     const navigator = v_flex().flex_none().min_h(0).border_color(t.border)
       .when(wide, el => el.w(sideW).border_r(1))
