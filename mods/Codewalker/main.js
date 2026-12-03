@@ -112,7 +112,8 @@ function toggleReview() {
 // the same control as its Files and Changes buttons.
 function reviewButton() {
   const t = theme(), on = Boolean(reviewPanel()?.on);
-  return h_flex().size_full().pr(10).justify_end().items_center().bg(t.chrome).border_b(1).border_color(t.border)
+  return h_flex().size_full().pr(10).justify_end().items_center().bg(t.chrome)
+    .when(props()?.bare !== true, el => el.border_b(1).border_color(t.border))
     .child(h_flex().id("panel-review").h(26).px(8).gap(5).flex_none().items_center().rounded(6).text_size(12)
       .bg(on ? t.selected : t.chrome).text_color(on ? t.foreground : t.muted)
       .hover(s => s.bg(t.hover)).on_mouse_down("left", stop)
@@ -1968,9 +1969,10 @@ export default class Codewalker extends View {
       .child(resizable_panel().size(Math.round(Math.min(220, Math.max(144, this.height * 0.26)))).size_range(96).child(this.history.view(this)))
       .child(resizable_panel().size_range(216).child(comparison)) : comparison;
 
-    return v_flex().id("codewalker").size_full().min_w(0).min_h(0).bg(t.background).text_color(t.foreground).text_size(13).track_focus(this.handle)
-      // Docked beside the agent it is a card, like Changes; a window or pane has Herdr's frame.
-      .when(!props()?.overlay && !this.framed, el => el.rounded(10).overflow_hidden().border_1().border_color(t.border))
+    const panelProps = props();
+    return v_flex().id("codewalker").size_full().min_w(0).min_h(0).text_color(t.foreground).text_size(13).track_focus(this.handle)
+      .when(panelProps?.bare !== true, el => el.bg(t.background))
+      .when(panelProps?.bare !== true && !panelProps?.overlay && !this.framed, el => el.rounded(10).overflow_hidden().border_1().border_color(t.border))
       .on_size_change((size, cx) => {
         if (this.width === size.width && this.height === size.height) return;
         this.width = size.width; this.height = size.height; cx.notify();

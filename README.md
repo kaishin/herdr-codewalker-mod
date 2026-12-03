@@ -122,6 +122,8 @@ The snippets below are fragments to merge into that copy, not replacement layout
    { "id": "review", "type": "block", "content": { "mod": "Codewalker" } }
    ```
 
+Add `"props": { "bare": true }` to the Review block's `content` to let the layout draw the panel background and frame. Add `"bare": true` to the toolbar button's props to omit its bottom line.
+
 Keep the IDs **`panel`**, **`panel-body`**, and **`review`** exactly as shown: Codewalker uses them to find, select, and show the panel. Each ID must occur only once. The `panel` column and `panel-body` stack already exist in a copy of `main`; these fragments alone do not create them in an unrelated layout.
 
 Save your personal layout, then click **Review** to show or hide the panel. The button adds `"review"` to the shared `workspace.panels` list, so the shipped tabs mod remembers it per space. The `mod.open:Codewalker` key now toggles this panel instead of a pane. Review follows the focused terminal's checkout and machine. No pinned folder or personal path is needed.
