@@ -1806,6 +1806,7 @@ export default class Codewalker extends View {
       : !this.folder ? this.emptyState("Open a checkout", "Enter the absolute path of a Git checkout above.")
       : !previous && this.pullRequests.loading ? this.emptyState("Loading pull request…", "Checking the current branch.", true)
       : !previous ? this.emptyState("Pull request not checked", "Use Refresh to check the current branch.")
+      : previous.reason === "no-remote" ? this.emptyState("No Git remote", "Add a GitHub remote, then use Refresh.")
       : this.emptyState("No open pull request", previous.branch === null
         ? "Check out a branch to review its pull request."
         : "This branch has no open pull request. Refresh after you open one.");

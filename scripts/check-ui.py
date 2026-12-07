@@ -222,22 +222,29 @@ def main():
         no_pr = 'this.width = 300; this.source = "pr"; this.pullRequest = null; this.prHead = null; this.intent = null; this.files = []; this.threads = []; this.rows = []; this.drafts = []; this.pullRequests.previous = {branch:"example-feature",pr:null};'
         detached = no_pr + ' this.pullRequests.previous.branch = null;'
         pr_idle = no_pr + ' this.pullRequests.previous = null;'
+        no_remote = pr_idle + ' this.applyCurrentPullRequest({branch:"example-feature",pr:null,reason:"no-remote"}, cx);'
         pr_loading = pr_idle + ' this.pullRequests.loading = true;'
         pr_error = pr_idle + ' this.error = "Sign in to GitHub CLI";'
-        for pending, extra in (("null", tree), ("null", picker), ("null", tree_wide), ("null", tree_error), ("null", pr), ("null", pr_description), ("null", pr_description_wide), ("null", no_pr), ("null", detached), ("null", pr_idle), ("null", pr_loading), ("null", pr_error), ("null", expandable), ("null", expanded), ("null", cached), ("null", ""), ('"src/other.py"', ""), ("null", hover), ("null", docked), ("null", listing), ("null", history), ("null", clearing), ("null", uncertain), ("null", editing), ("null", deleting), ("null", sending), ("null", viewed), ("null", hidden), ("null", branch), ("null", commit), ("null", remote), ("null", unfolded), ("null", inside), ("null", crowded)):
+        pr_empty_states = (no_pr, detached, no_remote, pr_idle, pr_loading, pr_error)
+        variants = (("null", tree), ("null", picker), ("null", tree_wide), ("null", tree_error), ("null", pr), ("null", pr_description), ("null", pr_description_wide),
+                    *(("null", state) for state in pr_empty_states), ("null", expandable), ("null", expanded), ("null", cached), ("null", ""), ('"src/other.py"', ""), ("null", hover), ("null", docked), ("null", listing), ("null", history), ("null", clearing), ("null", uncertain), ("null", editing), ("null", deleting), ("null", sending), ("null", viewed), ("null", hidden), ("null", branch), ("null", commit), ("null", remote), ("null", unfolded), ("null", inside), ("null", crowded))
+        for pending, extra in variants:
             (destination / "main.js").write_text(FIXTURE.replace("PENDING", pending).replace("EXTRA", extra))
             result = subprocess.run(["herdr-app", "check", str(destination), "--print-spec"],
                                     capture_output=True, text=True)
             assert result.returncode == 0, (extra, result.stderr)
             spec = result.stdout
             narrow = extra in (tree, picker, tree_error, pr, expandable, docked, viewed, hidden, branch, commit, cached, remote, unfolded, inside, crowded)
-            if extra in (no_pr, detached, pr_idle, pr_loading, pr_error):
+            if extra in pr_empty_states:
                 assert 'Button "scope-pr"' in spec, "PR remains a top comparison tab"
                 assert ':id[Str("review-diff-' not in spec and ':id[Str("pr-description-' not in spec, "A branch without an open PR has no comparison or metadata"
                 assert 'Select a pull request' not in spec, "No repository-wide picker"
                 assert ('"No open pull request"' in spec) == (extra in (no_pr, detached)), "Only a completed lookup can report an absent PR"
                 assert ('"Loading pull request…"' in spec) == (extra == pr_loading), "Only an active lookup should spin"
                 assert ('"Pull request not checked"' in spec) == (extra == pr_idle), "An unfinished but idle lookup must offer recovery"
+                assert ('"No Git remote"' in spec) == (extra == no_remote), "A checkout without a remote has its own completed state"
+                if extra == no_remote:
+                    assert 'Add a GitHub remote, then use Refresh.' in spec
                 if extra == no_pr:
                     assert 'Refresh after you open one.' in spec, "The empty state explains how to get a PR"
                 if extra == detached:

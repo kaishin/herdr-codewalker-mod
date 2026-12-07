@@ -45,6 +45,19 @@ test("both Git readers tag ordinary folders and bare repos, but not discovery fa
   }
 });
 
+test("a checkout without a remote completes PR discovery without calling GitHub", async t => {
+  const cwd = await mkdtemp(path.join(tmpdir(), "codewalker-no-remote-"));
+  t.after(() => rm(cwd, { recursive: true, force: true }));
+  assert.equal(spawnSync("git", ["init", "-b", "main", cwd]).status, 0);
+  const git = run();
+  const execute = async (command, args, where) => {
+    assert.equal(command, "git", "no GitHub command should run without a remote");
+    return git(command, args, where);
+  };
+  const client = new PullRequestClient(execute, { cwd, on: "build" });
+  assert.deepEqual(await client.current(null), { branch: "main", pr: null, reason: "no-remote" });
+});
+
 test("an error after successful discovery cannot select the non-worktree state", async () => {
   const message = "fatal: not a git repository (or any of the parent directories): .git\n";
   const execute = async (_cmd, args) => args.includes("--show-toplevel")

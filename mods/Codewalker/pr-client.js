@@ -33,14 +33,14 @@ export class PullRequestClient {
     let remotes;
     try {
       remotes = (await this.command("git", ["--no-optional-locks", "remote"])).trim().split("\n").filter(Boolean);
+      // A checkout without a remote cannot have a PR on any branch.
+      if (!remotes.length) return { branch, pr: null, reason: "no-remote" };
       let pr = null;
-      if (remotes.length) {
-        try {
-          // No argument: gh uses the current branch and its tracking remote.
-          pr = JSON.parse(await this.command("gh", ["pr", "view", "--json", `${PR_FIELDS},state,body,mergeable,mergeStateStatus,additions,deletions,changedFiles`]));
-        } catch (error) {
-          if (!/no pull requests? (?:found|associated)|no pull request for branch/i.test(error.message)) throw error;
-        }
+      try {
+        // No argument: gh uses the current branch and its tracking remote.
+        pr = JSON.parse(await this.command("gh", ["pr", "view", "--json", `${PR_FIELDS},state,body,mergeable,mergeStateStatus,additions,deletions,changedFiles`]));
+      } catch (error) {
+        if (!/no pull requests? (?:found|associated)|no pull request for branch/i.test(error.message)) throw error;
       }
       if (await this.branch() !== branch) throw new Error("The branch changed while reading its pull request. Refresh to try again.");
       if (!pr || pr.state !== "OPEN") return { branch, pr: null };
