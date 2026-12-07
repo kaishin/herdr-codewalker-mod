@@ -58,6 +58,39 @@ test("a checkout without a remote completes PR discovery without calling GitHub"
   assert.deepEqual(await client.current(null), { branch: "main", pr: null, reason: "no-remote" });
 });
 
+test("PR comments read all three GitHub collections on the checkout machine and keep inline replies in their thread", async () => {
+  const at = hour => `2026-01-02T${hour}:00:00Z`;
+  const api = {
+    "issues/42/comments": [{ id: 8, author: "sam", body: "Thanks!", createdAt: at("13") }],
+    "pulls/42/reviews": [{ id: 8, author: "lee", body: "One question below.", state: "COMMENTED", createdAt: at("11") },
+      { id: 9, body: "", state: "APPROVED", createdAt: at("10") }, { id: 10, body: "Unsent", state: "PENDING" }],
+    "pulls/42/comments": [{ id: 2, in_reply_to_id: 1, body: "Done.", createdAt: at("12") },
+      { id: 1, path: "src/queue.js", original_start_line: 20, original_line: 24, body: "Check the ID.", createdAt: at("11") },
+      { id: 3, in_reply_to_id: 99, path: "src/config.js", subject_type: "file", body: "Reply to a deleted comment.", createdAt: at("14") }],
+  };
+  const remaining = new Set(Object.keys(api));
+  const client = new PullRequestClient(async (program, args, where) => {
+    assert.equal(program, "gh");
+    assert.deepEqual(where, { cwd: "/checkout", on: "build" });
+    assert.equal(args[0], "api");
+    assert.equal(args[args.indexOf("--hostname") + 1], "github.example.com");
+    assert.equal(args[args.indexOf("--method") + 1], "GET");
+    assert.ok(args.includes("--paginate"));
+    const endpoint = /^repos\/upstream\/queue\/(.+)\?/.exec(args[1])?.[1];
+    assert.ok(remaining.delete(endpoint), `Expected a single read from ${endpoint}`);
+    return { code: 0, stdout: api[endpoint].map(row => JSON.stringify(row)).join("\n") };
+  }, { cwd: "/checkout", on: "build" });
+  const invalid = client.comments("https://github.example.com/upstream/../pull/42");
+  await assert.rejects(invalid, /valid pull request address/);
+  const { top, inline } = await client.comments("https://github.example.com/upstream/queue/pull/42");
+  assert.equal(remaining.size, 0);
+  assert.deepEqual(top.map(message => [message.id, message.body]), [["review-8", "One question below."], ["comment-8", "Thanks!"]]);
+  assert.deepEqual(inline.map(thread => [thread.path, thread.start, thread.line, thread.note]), [
+    ["src/queue.js", 20, 24, "Outdated line"], ["src/config.js", null, null, "File comment"],
+  ]);
+  assert.deepEqual(inline.map(thread => thread.messages.map(message => message.body)), [["Check the ID.", "Done."], ["Reply to a deleted comment."]]);
+});
+
 test("an error after successful discovery cannot select the non-worktree state", async () => {
   const message = "fatal: not a git repository (or any of the parent directories): .git\n";
   const execute = async (_cmd, args) => args.includes("--show-toplevel")

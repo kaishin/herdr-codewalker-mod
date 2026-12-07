@@ -1587,7 +1587,7 @@ test("a stalled PR lookup stops loading and a retry is not overwritten by its la
   const gate = deferred();
   const { view, cx, drain } = await modules();
   view.intent = null;
-  view.pullRequests.client.current = () => gate.promise;
+  view.pullRequests.client.current = (_previous, _refresh, stage) => { stage("Waiting for GitHub CLI (gh pr view)"); return gate.promise; };
   let expire;
   cx.timer.after = (_ms, action) => { expire = () => action(cx); return { cancel() {} }; };
   view.applySource("pr", cx);
@@ -1595,7 +1595,7 @@ test("a stalled PR lookup stops loading and a retry is not overwritten by its la
   assert.equal(view.pullRequests.loading, true);
   expire?.();
   assert.equal(view.pullRequests.loading, false);
-  assert.match(view.error, /timed out.*Refresh/);
+  assert.match(view.error.summary, /timed out.*Waiting for GitHub CLI.*Refresh/);
   view.pullRequests.client.current = async () => ({ branch: "feature", pr: null });
   view.refresh(cx);
   await settle();
@@ -1678,6 +1678,54 @@ test("PR tabs save a draft before Description and keep file selection, page and 
   await drain();
   assert.equal(view.prTab, "changes", "failed saves do not hide the unsaved composer");
   assert.match(view.error, /disk full/);
+});
+
+test("PR Comments waits for the draft, reads on demand, and ignores results from the previous PR", async () => {
+  const save = deferred(), late = deferred();
+  const { view, cx, drain } = await modules();
+  const intent = view.intent;
+  let draftSaves = 0;
+  view.client.saveDraft = () => { draftSaves++; return draftSaves === 1 ? save.promise : Promise.resolve({ reviewId: view.reviewId, revision: 3 }); };
+  const pr = prFixture(), data = { top: [{ body: "GitHub note" }], inline: [] };
+  const calls = [];
+  view.pullRequests.client.current = async () => ({ branch: "feature", pr });
+  view.pullRequests.client.comments = async url => { calls.push(url); return calls.length === 1 ? data : late.promise; };
+  view.source = "pr";
+  view.intent = null;
+  view.refresh(cx);
+  await drain();
+  assert.equal(view.prTab, "description");
+  assert.equal(calls.length, 0, "metadata does not wait for or fetch comments");
+
+  view.setPRTab("changes", cx);
+  view.intent = intent;
+  view.composer.set_value("Keep this local draft");
+  view.setPRTab("comments", cx);
+  await settle();
+  assert.equal(view.prTab, "changes");
+  assert.equal(calls.length, 0);
+  save.resolve({ reviewId: view.reviewId, revision: 2 });
+  await drain();
+  assert.equal(view.prTab, "comments");
+  assert.equal(view.pullRequests.comments.data, data);
+  view.setPRTab("changes", cx);
+  assert.equal(view.intent, intent);
+  assert.equal(view.composer.value(), "Keep this local draft");
+
+  view.intent = null;
+  view.setPRTab("comments", cx);
+  view.refresh(cx, true);
+  await drain();
+  assert.deepEqual(calls, [pr.url], "tab revisits and background refresh do not poll GitHub comments");
+  view.refresh(cx);
+  await settle();
+  assert.deepEqual(calls, [pr.url, pr.url], "explicit refresh reloads Comments");
+  const another = prFixture({ number: 8, url: "https://github.com/example/taskboard/pull/8" });
+  view.applyCurrentPullRequest({ branch: "feature", pr: another }, cx);
+  late.resolve(data);
+  await drain();
+  assert.equal(view.prTab, "description");
+  assert.equal(view.pullRequests.comments.data, null);
 });
 
 test("PR Description is the default for a new PR, not a forced destination on head refresh or discussion navigation", async () => {

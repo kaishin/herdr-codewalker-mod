@@ -2,6 +2,7 @@ import { div } from "gpui-kit";
 import { h_flex, v_flex, TextView } from "gpui-base";
 import { theme } from "herdr";
 import { PullRequestClient } from "./pr-client.js";
+import { PullRequestComments } from "./pr-comments.js";
 import { reviewLabel } from "./pr-model.js";
 
 const LOOKUP_TIMEOUT_MS = 30_000;
@@ -10,7 +11,11 @@ const secondary = text => div().text_size(12).text_color(theme().muted).child(te
 const tone = kind => kind === "failed" ? theme().ansi1 : kind === "passed" ? theme().ansi2 : theme().muted;
 
 export class PullRequests {
-  constructor(execute, where) { this.execute = execute; this.reset(where); }
+  constructor(execute, where) {
+    this.execute = execute;
+    this.comments = new PullRequestComments();
+    this.reset(where);
+  }
 
   reset(where) {
     this.cancel();
@@ -19,6 +24,11 @@ export class PullRequests {
   }
 
   cancel() {
+    this.cancelLookup();
+    this.comments.select(null);
+  }
+
+  cancelLookup() {
     this.token?.deadline?.cancel();
     this.token = null;
     this.loading = false;
@@ -26,23 +36,24 @@ export class PullRequests {
 
   refresh(host, cx, quiet = false) {
     if (quiet && this.loading) return;
-    this.cancel();
-    const token = this.token = {}, client = this.client;
+    this.cancelLookup();
+    const token = this.token = { stage: "Starting the lookup" }, client = this.client;
     this.loading = true;
     // Bound the entire lookup, even if a command on the checkout's machine does not settle.
     token.deadline = cx.timer.after(LOOKUP_TIMEOUT_MS, cx => {
       if (this.token !== token) return;
       this.token = null;
       this.loading = false;
-      host.error = "Pull request lookup timed out. Use Refresh to try again.";
+      host.error = { summary: `Pull request lookup timed out. ${token.stage}. Use Refresh to try again.`,
+        diagnostic: client.where.on ? `Checkout machine: ${client.where.on}` : "Checkout machine: this computer" };
       cx.notify();
     });
     cx.notify();
     cx.spawn(async cx => {
       try {
-        const result = await client.current(this.previous, !quiet);
+        const result = await client.current(this.previous, !quiet, stage => { token.stage = stage; });
         if (this.token !== token || host.source !== "pr") return;
-        host.applyCurrentPullRequest(result, cx, () => this.token === token);
+        host.applyCurrentPullRequest(result, cx, () => this.token === token, !quiet);
       } catch (error) {
         if (this.token === token) {
           if (host.classifyReadFailure(error)) { this.previous = null; return; }

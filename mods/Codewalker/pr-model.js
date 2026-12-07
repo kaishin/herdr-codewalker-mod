@@ -38,11 +38,43 @@ export function prProblem(message, remotes, machine) {
 // Validate GitHub-provided PR addresses before opening or building fetch commands.
 export function prLocation(url) {
   const m = /^https:\/\/([A-Za-z0-9.-]+)\/([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)\/pull\/([1-9]\d*)(?:[/?#]|$)/.exec(String(url || ""));
-  return m && Number.isSafeInteger(Number(m[4])) ? { host: m[1].toLowerCase(), owner: m[2], name: m[3], number: Number(m[4]) } : null;
+  return m && ![m[2], m[3]].some(part => part === "." || part === "..") && Number.isSafeInteger(Number(m[4]))
+    ? { host: m[1].toLowerCase(), owner: m[2], name: m[3], number: Number(m[4]) } : null;
 }
 const attr = (tag, name) => (new RegExp(`\\s${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, "i").exec(tag) || []).slice(1).find(v => v !== undefined) || "";
 const linkText = alt => (String(alt).replace(/\s+/g, " ").trim() || "image").replace(/[[\]\\]/g, "\\$&");
 const linkTo = (alt, url) => /^https?:\/\//i.test(url) ? `[${linkText(alt)}](<${url.replace(/[<>\s]/g, encodeURIComponent)}>)` : linkText(alt);
+const reviewStates = { APPROVED: "Approved", CHANGES_REQUESTED: "Changes requested", COMMENTED: "Review", DISMISSED: "Dismissed review" };
+const byDate = (a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? ""));
+const lineNumber = line => Number.isInteger(line) && line > 0 ? line : null;
+
+function comment(item, kind, review) {
+  const body = imagesAsText(item.body);
+  return { id: `${kind}-${item.id}`, author: item.author || "ghost", url: item.url, createdAt: item.createdAt,
+    body: body.slice(0, 12000), shortened: body.length > 12000 || item.body?.length > 12000, review };
+}
+
+export function normalizePRComments(conversation, reviews, inline) {
+  const top = [...conversation.map(item => comment(item, "comment")),
+    ...reviews.filter(item => item.body?.trim() && item.createdAt && item.state !== "PENDING")
+      .map(item => comment(item, "review", reviewStates[item.state] || "Review"))].sort(byDate);
+  const threads = new Map(), roots = new Map(inline.filter(item => item.in_reply_to_id == null).map(item => [item.id, item]));
+  for (const item of [...inline].sort(byDate)) {
+    const id = item.in_reply_to_id ?? item.id, root = roots.get(id);
+    if (!threads.has(id)) {
+      const anchor = root ?? item, line = lineNumber(anchor.line), original = lineNumber(anchor.original_line);
+      threads.set(id, { id, path: anchor.path || "Unknown file", line: line ?? original,
+        start: line ? lineNumber(anchor.start_line) : lineNumber(anchor.original_start_line),
+        note: anchor.subject_type === "file" ? "File comment" : !line && original ? "Outdated line" : anchor.side === "LEFT" && line ? "Old line" : null,
+        messages: [] });
+    }
+    const message = comment(item, "inline");
+    if (item === root) threads.get(id).messages.unshift(message);
+    else threads.get(id).messages.push(message);
+  }
+  return { top, inline: [...threads.values()].sort((a, b) => byDate(a.messages[0], b.messages[0])) };
+}
+
 export function imagesAsText(markdown) {
   return String(markdown || "").split(/(^ {0,3}(?:```|~~~)[^\n]*\n[\s\S]*?(?:^ {0,3}(?:```|~~~)[ \t]*$|(?![\s\S])))/m).map((part, i) => i % 2 ? part : part
     .replace(/<a\s[^>]*>\s*(<img\b[^>]*>)\s*<\/a>/gi, (link, img) => linkTo(attr(img, "alt"), attr(link, "href") || attr(img, "src")))

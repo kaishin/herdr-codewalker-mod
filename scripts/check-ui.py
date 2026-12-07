@@ -219,6 +219,17 @@ def main():
         pr = 'this.width = 368; this.height = 900; this.source = "pr"; this.prTab = "changes"; this.prBranch = "example-feature"; this.prHead = "a".repeat(40); this.prBase = "b".repeat(40); this.pullRequest = {number:7,title:"Make retries safe",url:"https://github.com/example/taskboard/pull/7",author:{login:"example"},headRefName:"example-feature",baseRefName:"main",body:"Use a stable job ID.",checks:{kind:"passed",label:"1 passed"},checksList:[{name:"Tests",state:"SUCCESS"}],reviewDecision:"APPROVED"};'
         pr_description = pr + ' this.prTab = "description";'
         pr_description_wide = pr_description + ' this.width = 1100; this.pullRequest.body = "Long PR description\\n\\n".repeat(80);'
+        pr_comments = pr + '''
+          this.prTab = "comments"; this.width = 300;
+          this.pullRequests.comments.select(this.pullRequest.url);
+          const url = this.pullRequest.url;
+          this.pullRequests.comments.data = {
+            top: [{id:"comment-1",author:"example",body:"A top-level question",url:`${url}#issuecomment-1`}],
+            inline: [{id:2,path:"src/queue.py",start:12,line:16,note:"Outdated line",messages:[
+              {id:"inline-2",author:"reviewer",body:"An inline question",url:`${url}#discussion_r2`},
+              {id:"inline-3",author:"example",body:"An inline reply",url:`${url}#discussion_r3`},
+            ]}],
+          };'''
         no_pr = 'this.width = 300; this.source = "pr"; this.pullRequest = null; this.prHead = null; this.intent = null; this.files = []; this.threads = []; this.rows = []; this.drafts = []; this.pullRequests.previous = {branch:"example-feature",pr:null};'
         detached = no_pr + ' this.pullRequests.previous.branch = null;'
         pr_idle = no_pr + ' this.pullRequests.previous = null;'
@@ -226,7 +237,7 @@ def main():
         pr_loading = pr_idle + ' this.pullRequests.loading = true;'
         pr_error = pr_idle + ' this.error = "Sign in to GitHub CLI";'
         pr_empty_states = (no_pr, detached, no_remote, pr_idle, pr_loading, pr_error)
-        variants = (("null", tree), ("null", picker), ("null", tree_wide), ("null", tree_error), ("null", pr), ("null", pr_description), ("null", pr_description_wide),
+        variants = (("null", tree), ("null", picker), ("null", tree_wide), ("null", tree_error), ("null", pr), ("null", pr_description), ("null", pr_description_wide), ("null", pr_comments),
                     *(("null", state) for state in pr_empty_states), ("null", expandable), ("null", expanded), ("null", cached), ("null", ""), ('"src/other.py"', ""), ("null", hover), ("null", docked), ("null", listing), ("null", history), ("null", clearing), ("null", uncertain), ("null", editing), ("null", deleting), ("null", sending), ("null", viewed), ("null", hidden), ("null", branch), ("null", commit), ("null", remote), ("null", unfolded), ("null", inside), ("null", crowded))
         for pending, extra in variants:
             (destination / "main.js").write_text(FIXTURE.replace("PENDING", pending).replace("EXTRA", extra))
@@ -253,19 +264,30 @@ def main():
                     assert 'Sign in to GitHub CLI' in spec, "Lookup errors remain visible instead of claiming no PR"
                 assert "WARN" not in warnings(result.stderr), result.stderr
                 continue
-            if extra in (pr, pr_description, pr_description_wide):
-                check_siblings(spec, 'Button "pr-tab-description"', 'Button "pr-tab-changes"')
+            if extra in (pr, pr_description, pr_description_wide, pr_comments):
+                check_siblings(spec, 'Button "pr-tab-description"', 'Button "pr-tab-changes"', 'Button "pr-tab-comments"')
                 frames = [next(line for line in spec.splitlines() if f':id[Str("{name}-segments")]' in line).split(')]', 1)[1]
                           for name in ("scope", "pr-tab")]
                 assert frames[0] == frames[1], "PR and scope controls use the same segmented frame, spacing and colors"
-                for name in ("pr-tab-description", "pr-tab-changes"):
+                for name in ("pr-tab-description", "pr-tab-changes", "pr-tab-comments"):
                     segment = next(line for line in spec.splitlines() if f'Button "{name}"' in line)
                     assert '.h[Number(20.0)]' in segment and '.rounded[Number(5.0)]' in segment and '.border_b[' not in segment, "PR segments match the top control instead of using underline tabs"
                 assert 'Button "pr-github"' in spec and 'Button "choose-pr"' not in spec, "Only the current PR is available"
                 assert spec.count('"#7"') == 1 and 'Open pull request #7 on GitHub' in spec, "The PR number labels the GitHub button, without a separate trailing number"
                 assert 'Hide details' not in spec, "Tabs replace the collapsible details block"
-                description = extra != pr
-                assert (':id[Str("pr-description-' in spec) == description, "Description and Changes are separate content areas"
+                description = extra in (pr_description, pr_description_wide)
+                assert (':id[Str("pr-description-' in spec) == description, "Description has its own content area"
+                assert (':id[Str("pr-comments-' in spec) == (extra == pr_comments), "Comments has its own content area"
+                if extra == pr_comments:
+                    scroll = next(line for line in spec.splitlines() if ':id[Str("pr-comments-' in line)
+                    assert '.flex_1' in scroll and ':overflow_y_scrollbar' in scroll, "Comments scroll in the full remaining height"
+                    assert ':id[Str("review-diff-' not in spec and 'Loading GitHub comments' not in spec
+                    for expected in ('Conversation', 'Inline comments', 'src/queue.py:12–16', 'Outdated line',
+                                     'A top-level question', 'An inline question', 'An inline reply'):
+                        assert expected in spec, expected
+                    assert 'Open reviewer’s comment on GitHub' in spec
+                    assert "WARN" not in warnings(result.stderr), result.stderr
+                    continue
                 if description:
                     scroll = next(line for line in spec.splitlines() if ':id[Str("pr-description-' in line)
                     assert '.flex_1' in scroll and '.min_h[Number(0.0)]' in scroll and ':overflow_y_scrollbar' in scroll and '.max_h' not in scroll, "Description scrolls through all remaining height, without the old fixed cap"

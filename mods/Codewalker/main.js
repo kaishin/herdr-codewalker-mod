@@ -372,27 +372,33 @@ export default class Codewalker extends View {
     this.read(cx, { quiet });
   }
 
-  applyCurrentPullRequest(result, cx, current = () => true) {
+  applyCurrentPullRequest(result, cx, current = () => true, refreshComments = false) {
     if (this.source !== "pr" || !current() || this.saving || this.leaving || this.sending || this.viewing || this.editing?.saving) return;
     this.outsideWorktree = false;
     const { branch, pr } = result;
-    if (branch === this.prBranch && (pr?.headRefOid ?? null) === this.prHead && (pr?.baseRefOid ?? null) === this.prBase) {
-      this.pullRequests.previous = result;
+    const samePR = pr?.url === this.pullRequest?.url;
+    const updatePR = cx => {
       this.pullRequest = pr;
+      this.pullRequests.previous = result;
+      const { client, comments } = this.pullRequests;
+      comments.select(pr?.url ?? null);
+      if (this.mode === "files" && this.prTab === "comments") comments.load(client, pr, cx, refreshComments);
+    };
+    if (samePR && branch === this.prBranch && (pr?.headRefOid ?? null) === this.prHead && (pr?.baseRefOid ?? null) === this.prBase) {
       this.error = null;
+      updatePR(cx);
       this.read(cx);
       return;
     }
     this.withSavedDraft(cx, cx => {
       if (!current() || this.source !== "pr") return;
       this.rememberComparison();
-      if (branch !== this.prBranch || pr?.url !== this.pullRequest?.url) this.prTab = "description";
+      if (branch !== this.prBranch || !samePR) this.prTab = "description";
       this.prBranch = branch;
       this.prBase = pr?.baseRefOid ?? null;
       this.prHead = pr?.headRefOid ?? null;
-      this.pullRequest = pr;
-      this.pullRequests.previous = result;
       this.resetContext({ keepComparisons: true });
+      updatePR(cx);
       const restored = this.restoreComparison();
       this.read(cx, { quiet: restored });
       cx.notify();
@@ -711,7 +717,6 @@ export default class Codewalker extends View {
     if (this.saving || this.leaving || this.sending || this.viewing || this.editing?.saving) return;
     const base = source === "branch" ? value ?? this.baseInput.value().trim() : this.base;
     const commit = source === "commit" ? value ?? this.commitInput.value().trim() : this.commitRef;
-    if (source !== "pr") this.pullRequests.cancel();
     if (source === "commit" && !commit) { this.error = "Enter a commit SHA or ref."; cx.notify(); return; }
     if (source === "branch" && !base) { this.error = "Enter a base ref before opening a branch comparison."; cx.notify(); return; }
     if (source === this.source && (source === "commit" ? !resolveCommit && this.commitRef === commit : source !== "branch" || this.base === base)) {
@@ -721,6 +726,7 @@ export default class Codewalker extends View {
       return;
     }
     this.withSavedDraft(cx, cx => {
+      if (source !== "pr") this.pullRequests.cancel();
       this.rememberComparison();
       this.mode = "files";
       this.source = source;
@@ -1793,10 +1799,15 @@ export default class Codewalker extends View {
   }
 
   setPRTab(tab, cx) {
-    if (!["description", "changes"].includes(tab) || this.saving || this.leaving || this.editing?.saving) return;
+    if (!["description", "changes", "comments"].includes(tab) || this.saving || this.leaving || this.editing?.saving) return;
     if (this.prTab === tab && this.mode === "files") return;
-    const select = cx => { this.prTab = tab; this.mode = "files"; cx.notify(); };
-    if (tab === "description") this.withSavedDraft(cx, select);
+    const select = cx => {
+      this.prTab = tab;
+      this.mode = "files";
+      if (tab === "comments") this.pullRequests.comments.load(this.pullRequests.client, this.pullRequest, cx);
+      cx.notify();
+    };
+    if (tab !== "changes") this.withSavedDraft(cx, select);
     else select(cx);
   }
 
@@ -2024,7 +2035,7 @@ export default class Codewalker extends View {
         })))))
       .when(!this.outsideWorktree && !walking && this.isHistory(), el => el.child(this.history.controls(this)))
       .when(!this.outsideWorktree && !walking && this.source === "pr" && Boolean(this.pullRequest), el => el.child(h_flex().id("pr-tabs").min_h(40).flex_none().px(compact ? 10 : 14).py(7).gap(compact ? 4 : 6).flex_wrap().items_center().border_b(1).border_color(t.border)
-        .child(this.segments("pr-tab", [["description", "Description"], ["changes", "Changes"]], this.mode === "files" ? this.prTab : "changes", (tab, cx) => this.setPRTab(tab, cx), {
+        .child(this.segments("pr-tab", [["description", "Description"], ["changes", "Changes"], ["comments", "Comments"]], this.mode === "files" ? this.prTab : "changes", (tab, cx) => this.setPRTab(tab, cx), {
           compact, disabled: this.saving || this.leaving || this.editing?.saving === true,
           label: (_tab, label) => `Show pull request ${label.toLowerCase()}`,
         }))
@@ -2048,7 +2059,9 @@ export default class Codewalker extends View {
       // collapse. Stacked: a native divider resizes files and diff without remounting editors.
       .child(this.outsideWorktree ? this.emptyState("No Git worktree", walking ? "Go back to Review to choose a checkout." : "Open a folder in a Git checkout to review its changes.").flex_1()
         : walking ? (this.mode === "send" ? this.sendView() : walkthroughBody(this, { wide, compact }, cx))
-        : this.source === "pr" && !this.pullRequest ? this.prEmptyView() : this.mode === "send" ? this.sendView() : this.mode === "discussions" ? this.discussionsView(cx) : this.mode === "walkthroughs" ? walkthroughList(this) : this.source === "pr" && this.prTab === "description" ? this.pullRequests.description(this, this.pullRequest)
+        : this.source === "pr" && !this.pullRequest ? this.prEmptyView() : this.mode === "send" ? this.sendView() : this.mode === "discussions" ? this.discussionsView(cx) : this.mode === "walkthroughs" ? walkthroughList(this)
+        : this.source === "pr" && this.prTab === "description" ? this.pullRequests.description(this, this.pullRequest)
+        : this.source === "pr" && this.prTab === "comments" ? this.pullRequests.comments.view(this, this.pullRequests.client, this.pullRequest)
         : reviewBody)
       .child(h_flex().h(26).flex_none().px(14).gap(8).items_center().border_t(1).border_color(t.border).text_size(11)
         .child(div().size(6).flex_none().rounded_full().bg(this.error || !this.outsideWorktree && this.history.error && this.isHistory() ? t.blocked : this.reading || this.pullRequests.loading || this.history.loading ? t.working : t.idle))
