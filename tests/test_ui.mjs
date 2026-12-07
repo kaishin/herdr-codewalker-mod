@@ -1552,31 +1552,58 @@ test("a branch switch during PR metadata loading cannot return the old branch's 
   await assert.rejects(client.current(null), /branch changed/);
 });
 
-test("PR scope saves drafts before entry, uses pinned endpoints for review, and clears the content when the branch has no PR", async () => {
-  const { view, cx, drain } = await modules();
+test("PR scope saves drafts before entry, pins endpoints, and clears the comparison when the PR merges", async () => {
+  const pr = prFixture();
+  const { view, cx, drain } = await modules({ exec: async (program, args) => ({ code: 0, stdout: program === "gh" ? JSON.stringify(pr)
+    : args.includes("symbolic-ref") ? "feature\n" : args.includes("remote") ? "origin\n" : "/checkout\n" }) });
+  view.pullRequests.reset({ cwd: view.folder, on: view.on });
   let saves = 0;
   view.client.saveDraft = async () => { saves++; return { reviewId: view.reviewId, revision: 2 }; };
-  const pr = { ...prFixture(), checks: { kind: "passed", label: "1 passed" }, checksList: [] };
-  view.pullRequests.client.current = async () => ({ branch: "feature", pr });
-  let readContext;
-  view.client.review = async context => { readContext = { ...context }; return { ...review(), branch: "feature", detail: null }; };
+  const reads = [];
+  view.client.review = async context => { reads.push({ ...context }); return { ...review(), files: [{ path: "a.txt" }], detail: null }; };
   view.applySource("pr", cx);
   await drain();
   assert.equal(saves, 1);
   assert.equal(view.source, "pr");
-  assert.equal(readContext.baseRef, pr.baseRefOid);
-  assert.equal(readContext.commitRef, pr.headRefOid);
-  assert.equal(readContext.prBranch, "feature");
+  assert.equal(reads[0].baseRef, pr.baseRefOid);
+  assert.equal(reads[0].commitRef, pr.headRefOid);
+  assert.equal(reads[0].prBranch, "feature");
   assert.equal(view.pullRequest.number, 7);
   assert.equal(view.intent, null);
-  view.pullRequests.client.current = async () => ({ branch: "no-pr", pr: null });
+  assert.equal(view.files.length, 1);
+  const openReads = reads.length;
+  pr.state = "MERGED";
   view.refresh(cx);
   await drain();
+  assert.equal(view.pullRequests.loading, false);
+  assert.equal(view.pullRequests.previous.branch, "feature", "absence is a completed lookup, not initial loading");
   assert.equal(view.pullRequest, null);
-  assert.equal(view.prHead, null);
   assert.equal(view.files.length, 0);
-  assert.equal(view.rows.length, 0);
-  assert.equal(view.threads.length, 0);
+  assert.equal(view.error, null);
+  assert.equal(reads.length, openReads, "no comparison runs for a merged PR");
+});
+
+test("a stalled PR lookup stops loading and a retry is not overwritten by its late answer", async () => {
+  const gate = deferred();
+  const { view, cx, drain } = await modules();
+  view.intent = null;
+  view.pullRequests.client.current = () => gate.promise;
+  let expire;
+  cx.timer.after = (_ms, action) => { expire = () => action(cx); return { cancel() {} }; };
+  view.applySource("pr", cx);
+  await settle();
+  assert.equal(view.pullRequests.loading, true);
+  expire?.();
+  assert.equal(view.pullRequests.loading, false);
+  assert.match(view.error, /timed out.*Refresh/);
+  view.pullRequests.client.current = async () => ({ branch: "feature", pr: null });
+  view.refresh(cx);
+  await settle();
+  gate.resolve({ branch: "feature", pr: prFixture() });
+  await drain();
+  assert.equal(view.pullRequests.loading, false);
+  assert.equal(view.pullRequests.previous.branch, "feature");
+  assert.equal(view.pullRequest, null);
   assert.equal(view.error, null);
 });
 

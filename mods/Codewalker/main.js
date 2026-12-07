@@ -1804,7 +1804,8 @@ export default class Codewalker extends View {
     const previous = this.pullRequests.previous;
     const content = this.error ? div()
       : !this.folder ? this.emptyState("Open a checkout", "Enter the absolute path of a Git checkout above.")
-      : !previous ? this.emptyState("Loading pull request…", "Checking the current branch.", true)
+      : !previous && this.pullRequests.loading ? this.emptyState("Loading pull request…", "Checking the current branch.", true)
+      : !previous ? this.emptyState("Pull request not checked", "Use Refresh to check the current branch.")
       : this.emptyState("No open pull request", previous.branch === null
         ? "Check out a branch to review its pull request."
         : "This branch has no open pull request. Refresh after you open one.");
@@ -2008,7 +2009,7 @@ export default class Codewalker extends View {
             : source === "pr" ? "Merge base → selected PR head · no working-tree changes"
             : "HEAD → working tree · staged, unstaged and untracked files" }))
         .child(div().flex_1())
-        .child(this.button("refresh", "", cx => this.refresh(cx), { icon: ICON.refresh, tooltip: this.loading ? "Refreshing…" : this.source === "pr" ? "Refresh the current branch’s PR and compare its latest head" : "Refresh", enabled: !this.loading && !this.pullRequests.loading && !this.history.loading && !this.saving }))
+        .child(this.button("refresh", "", cx => this.refresh(cx), { icon: ICON.refresh, tooltip: this.loading || this.pullRequests.loading ? "Refreshing…" : this.source === "pr" ? "Refresh the current branch’s PR and compare its latest head" : "Refresh", enabled: !this.loading && !this.pullRequests.loading && !this.history.loading && !this.saving }))
         .child(this.button("toggle-discussions", !compact && openCount ? String(openCount) : "", cx => { this.mode = this.mode === "discussions" ? "files" : "discussions"; cx.notify(); },
           { icon: ICON.message, enabled: !this.outsideWorktree, selected: this.mode === "discussions", label: "Discussions", tooltip: this.mode === "discussions" ? "Back to changed files" : `${this.filter === "all" ? "All" : "Active"} discussions · ${openCount} open` }))
         .when(!this.outsideWorktree && (this.walkthroughs.length > 0 || this.mode === "walkthroughs"), el => el.child(this.button("toggle-walkthroughs", !compact && openWalkthroughs ? String(openWalkthroughs) : "", cx => { this.mode = this.mode === "walkthroughs" ? "files" : "walkthroughs"; cx.notify(); },

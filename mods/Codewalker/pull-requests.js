@@ -4,6 +4,7 @@ import { theme } from "herdr";
 import { PullRequestClient } from "./pr-client.js";
 import { reviewLabel } from "./pr-model.js";
 
+const LOOKUP_TIMEOUT_MS = 30_000;
 const http = url => /^https:\/\//i.test(url || "");
 const secondary = text => div().text_size(12).text_color(theme().muted).child(text);
 const tone = kind => kind === "failed" ? theme().ansi1 : kind === "passed" ? theme().ansi2 : theme().muted;
@@ -12,17 +13,30 @@ export class PullRequests {
   constructor(execute, where) { this.execute = execute; this.reset(where); }
 
   reset(where) {
+    this.cancel();
     this.client = new PullRequestClient(this.execute, where);
-    this.token = this.previous = null;
+    this.previous = null;
+  }
+
+  cancel() {
+    this.token?.deadline?.cancel();
+    this.token = null;
     this.loading = false;
   }
 
-  cancel() { this.token = null; this.loading = false; }
-
   refresh(host, cx, quiet = false) {
     if (quiet && this.loading) return;
+    this.cancel();
     const token = this.token = {}, client = this.client;
     this.loading = true;
+    // Bound the entire lookup, even if a command on the checkout's machine does not settle.
+    token.deadline = cx.timer.after(LOOKUP_TIMEOUT_MS, cx => {
+      if (this.token !== token) return;
+      this.token = null;
+      this.loading = false;
+      host.error = "Pull request lookup timed out. Use Refresh to try again.";
+      cx.notify();
+    });
     cx.notify();
     cx.spawn(async cx => {
       try {
@@ -37,8 +51,12 @@ export class PullRequests {
           host.error = p?.kind && !p.raw ? { summary, diagnostic: error.message } : summary;
         }
       } finally {
-        if (this.token === token) this.loading = false;
-        cx.notify();
+        if (this.token === token) {
+          token.deadline.cancel();
+          token.deadline = null;
+          this.loading = false;
+          cx.notify();
+        }
       }
     });
   }
