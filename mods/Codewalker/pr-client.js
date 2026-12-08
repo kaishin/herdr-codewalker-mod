@@ -26,6 +26,15 @@ export class PullRequestClient {
     return result.stdout.trim();
   }
 
+  // A merged or closed PR's head is fixed, but its branch can get more commits.
+  // headMoved: the checkout's HEAD is not that head. Open PRs are not checked.
+  async withHead(result) {
+    if (!result.pr || result.pr.state === "OPEN") return result;
+    const head = await this.execute("git", ["--no-optional-locks", "rev-parse", "--verify", "--quiet", "HEAD^{commit}"], this.where);
+    const moved = head.code !== 0 || head.stdout.trim() !== result.pr.headRefOid;
+    return moved === result.pr.headMoved ? result : { ...result, pr: { ...result.pr, headMoved: moved } };
+  }
+
   async comments(url) {
     const target = prLocation(url);
     if (!target) throw new Error("GitHub did not return a valid pull request address.");
@@ -50,7 +59,7 @@ export class PullRequestClient {
     if (!branch) return { branch, pr: null };
     // Check the branch on watch/timer events; network reads only on entry,
     // explicit Refresh, or a branch change. A missing PR is cached as well.
-    if (!refresh && previous?.branch === branch) return previous;
+    if (!refresh && previous?.branch === branch) return this.withHead(previous);
     let remotes;
     try {
       stage("Reading Git remotes");
@@ -66,11 +75,12 @@ export class PullRequestClient {
       }
       stage("Verifying the branch after the GitHub lookup");
       if (await this.branch() !== branch) throw new Error("The branch changed while reading its pull request. Refresh to try again.");
-      if (!pr || pr.state !== "OPEN") return { branch, pr: null };
+      // gh prefers the branch's open PR, else its latest merged or closed one.
+      if (!pr) return { branch, pr: null };
       if (!prLocation(pr.url) || ![pr.baseRefOid, pr.headRefOid].every(oid => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid || ""))) throw new Error("GitHub did not return a PR address and full base/head commit IDs.");
       const body = imagesAsText(pr.body);
-      return { branch, pr: { ...slimPR(pr), body: body.slice(0, 12000), bodyTruncated: body.length > 12000,
-        checksList: (pr.statusCheckRollup || []).map(c => ({ name: c.name || c.context || "Check", state: c.conclusion || c.state || c.status || "UNKNOWN", url: c.detailsUrl || c.targetUrl })) } };
+      return await this.withHead({ branch, pr: { ...slimPR(pr), body: body.slice(0, 12000), bodyTruncated: body.length > 12000,
+        checksList: (pr.statusCheckRollup || []).map(c => ({ name: c.name || c.context || "Check", state: c.conclusion || c.state || c.status || "UNKNOWN", url: c.detailsUrl || c.targetUrl })) } });
     } catch (error) {
       error.problem = remotes ? prProblem(error.message, remotes, this.where.on) : { title: "Could not read this checkout", detail: error.message };
       throw error;

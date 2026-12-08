@@ -29,6 +29,13 @@ const MARK_W = 22, SIGN_W = 16;
 // Docked beside the agent, Review stacks files above the diff. Wider, they sit side by side.
 const SPLIT_W = 760, COMPACT_W = 560;
 
+// Merged and closed PRs stay reviewable; the badge keeps them from reading as open.
+function prStateBadge(state) {
+  const t = theme(), merged = state === "MERGED", color = merged ? t.ansi5 : t.ansi1;
+  return h_flex().id("pr-state").flex_none().h(22).px(7).rounded(5).border_1().border_color(tint(color, 0x66)).bg(tint(color, 0x1a))
+    .items_center().text_size(11).text_color(color).child(merged ? "Merged" : "Closed");
+}
+
 // Ids and addresses on another machine carry its name ("vps/t7"); ones here do not.
 const idMachine = id => typeof id === "string" && id.includes("/") ? id.split("/")[0] : null;
 
@@ -638,6 +645,17 @@ export default class Codewalker extends View {
   // The docked panel shows the focused terminal's checkout, like Changes. A
   // folder inside the shown checkout is the same review. A draft is saved
   // before switching; a failed save keeps this review and its text.
+  // Called from render. Following focus can save a draft and reread, which
+  // notifies, and render may not notify. cx.spawn runs its body at once, still
+  // inside render, so a timer runs follow after render returns.
+  scheduleFollow(cx) {
+    if (this.fixed || this.followQueued) return;
+    const here = location(this.spaceId);
+    if (!here || here.key === this.followed || here.key === this.following) return;
+    this.followQueued = true;
+    cx.timer.after(0, cx => { this.followQueued = false; this.follow(cx); });
+  }
+
   follow(cx) {
     if (this.fixed) return;
     const here = location(this.spaceId);
@@ -1818,9 +1836,9 @@ export default class Codewalker extends View {
       : !previous && this.pullRequests.loading ? this.emptyState("Loading pull request…", "Checking the current branch.", true)
       : !previous ? this.emptyState("Pull request not checked", "Use Refresh to check the current branch.")
       : previous.reason === "no-remote" ? this.emptyState("No Git remote", "Add a GitHub remote, then use Refresh.")
-      : this.emptyState("No open pull request", previous.branch === null
+      : this.emptyState("No pull request", previous.branch === null
         ? "Check out a branch to review its pull request."
-        : "This branch has no open pull request. Refresh after you open one.");
+        : "This branch has no pull request. Refresh after you open one.");
     return v_flex().id("pr-empty").flex_1().min_h(0).child(content);
   }
 
@@ -1849,11 +1867,7 @@ export default class Codewalker extends View {
     if (this.launcher) return div();
     if (this.toolbar || (!this.framed && !props()?.overlay)) this.reconcileExpansion(cx);
     if (this.toolbar) return reviewButton();
-    // Following focus can save a draft and reread, which notifies; render may not.
-    if (!this.fixed) {
-      const here = location(this.spaceId);
-      if (here && here.key !== this.followed && here.key !== this.following) cx.spawn(async cx => this.follow(cx));
-    }
+    this.scheduleFollow(cx);
     this.watchAgents(cx);
     this.settleJump();
     const t = theme(), width = this.width, wide = width >= SPLIT_W, compact = width < COMPACT_W;
@@ -2040,11 +2054,14 @@ export default class Codewalker extends View {
           label: (_tab, label) => `Show pull request ${label.toLowerCase()}`,
         }))
         .child(div().flex_1().min_w(0))
+        .when(this.pullRequest.state === "MERGED" || this.pullRequest.state === "CLOSED", el => el.child(prStateBadge(this.pullRequest.state)))
         .child(this.button("pr-github", `#${this.pullRequest.number}`, cx => cx.open_url(this.pullRequest.url), { small: true, tooltip: `Open pull request #${this.pullRequest.number} on GitHub` }))
         .when(Boolean(this.error), el => el.child(this.button("pr-fetch-command", "Copy fetch command", cx => {
           const url = this.pullRequest.url.split("/pull/")[0];
           cx.write_to_clipboard(`git -C ${quote(this.folder)} fetch --no-tags -- ${quote(url)} ${quote(this.prBase)} ${quote(this.prHead)}`);
         }, { small: true, tooltip: "Copy a command to fetch the pinned PR commits on the checkout's machine. Codewalker does not run it." })))))
+      .when(!this.outsideWorktree && !walking && this.source === "pr" && this.pullRequest?.headMoved === true, el => el.child(div().id("pr-head-moved").flex_none().px(compact ? 10 : 14).py(6).border_b(1).border_color(t.border).text_size(12).text_color(t.muted)
+        .child(`This branch changed after the pull request was ${this.pullRequest.state === "MERGED" ? "merged" : "closed"}. Changes shows the pull request, not the checkout.`)))
       // Folder entry: on request, or until a checkout loads.
       .when(!walking && (this.editRoot || this.outsideWorktree || !this.folder || (this.source !== "pr" && !this.root && !this.reading)), el => el.child(h_flex().flex_none().px(14).py(8).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().flex_1().min_w(0).h(26).px(8).rounded(6).bg(t.background).border_1().border_color(t.input).cursor_text().on_mouse_down("left", stop)

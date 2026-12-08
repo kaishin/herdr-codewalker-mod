@@ -1,5 +1,10 @@
 # Bundle Update Log
 
+## 2026-12-08
+
+- **Change**: The docked panel follows focus from a timer after render, not from `cx.spawn` in render. `cx.spawn` runs its body at once, still in render, where `cx.notify()` throws. That stopped every PR lookup after a focus change until the 30-second timeout.
+- **Decision**: Merged and closed PRs stay reviewable, with a **Merged** or **Closed** badge. For them only, a local HEAD check shows a note when the branch changed after the PR. The empty state is now **No pull request**.
+
 ## 2026-11-25
 
 - **Change**: Diff rows and walkthrough excerpts have syntax colors from herdr-reviewer's line tokenizer (`highlight.js`, MIT, `LICENSE-reviewer`) in theme ANSI colors without red. Rows are colored once, only as far as shown. The test loader in `tests/test_ui.mjs` now links each module once, from the top, because `model.js` has an import. `scripts/check-ui.py` reads a colored row's text joined. With a load average near 20, `herdr-app check` sometimes interrupted a render on its time limit; scene times matched the previous commit.

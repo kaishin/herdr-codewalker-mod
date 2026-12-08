@@ -390,6 +390,36 @@ test("docked Review follows the focused terminal's folder, else the space's, and
   assert.equal(view.folder, "/projects/herdr");
 });
 
+test("render follows focus after it returns, so the pull request lookup starts", async () => {
+  // Like Herdr: spawn runs its body at once, and notify throws during render.
+  const state = { active: "a", cwd: null }, execs = [], timers = [];
+  let rendering = false;
+  const { view, cx, drain } = await modules({ ...twoSpaces(state), exec: async (program, args, where) => {
+    execs.push(`${where.cwd} ${program} ${args.at(-2)} ${args.at(-1)}`);
+    return args.includes("rev-parse") ? { code: 0, stdout: `${where.cwd}\n`, stderr: "" } : { code: 1, stdout: "", stderr: "" };
+  } });
+  const host = { ...cx,
+    notify() { if (rendering) throw new Error("notify during render"); },
+    spawn(action) { cx.tasks.push(Promise.resolve(action(host))); return { cancel() {} }; },
+    timer: { every: () => ({ cancel() {} }), after: (ms, action) => { if (ms === 0) timers.push(() => action(host)); return { cancel() {} }; } } };
+  view.intent = null;
+  view.source = "pr";
+  state.active = "b";
+  rendering = true;
+  view.scheduleFollow(host);
+  view.scheduleFollow(host);
+  rendering = false;
+  assert.equal(timers.length, 1, "one follow per focus change, not one per render");
+  assert.equal(view.folder, "/checkout", "nothing changes during render");
+  timers.shift()();
+  await drain();
+  assert.equal(view.folder, "/projects/b");
+  assert.deepEqual(execs.slice(0, 2), ["/projects/b git rev-parse --show-toplevel", "/projects/b git --short HEAD"]);
+  assert.equal(view.pullRequests.loading, false);
+  assert.equal(view.pullRequests.previous.branch, null);
+  assert.equal(view.error, null);
+});
+
 test("Change folder holds until focus moves to another folder", async () => {
   const state = { active: "a", cwd: "/projects/herdr" };
   const { view, cx, drain } = await modules({ ...twoSpaces(state), client: { review: async context => ({ ...review(), root: context.root }) } });
@@ -1508,11 +1538,12 @@ const prFixture = (overrides = {}) => ({ number: 7, title: "Make retries safe", 
 test("PR discovery uses gh's current branch, stays on its machine, and caches missing PRs without hiding auth failures", async () => {
   const { load } = await modules();
   const { PullRequestClient } = (await load(path.join(root, "mods/Codewalker/pr-client.js"))).namespace;
-  let branch = "feature", answer = prFixture(), ghError = null;
+  let branch = "feature", answer = prFixture(), ghError = null, head = "a".repeat(40);
   const calls = [];
   const execute = async (program, args, where) => {
     calls.push({ program, args: Array.from(args), ...where });
     if (program === "git" && args.includes("symbolic-ref")) return { code: branch ? 0 : 1, stdout: branch || "", stderr: "" };
+    if (program === "git" && args.includes("--verify")) return { code: 0, stdout: `${head}\n`, stderr: "" };
     if (program === "git") return { code: 0, stdout: "origin\n", stderr: "" };
     return ghError ? { code: 1, stderr: ghError } : { code: 0, stdout: JSON.stringify(answer) };
   };
@@ -1520,6 +1551,7 @@ test("PR discovery uses gh's current branch, stays on its machine, and caches mi
   const first = await client.current(null);
   assert.equal(first.pr.number, 7);
   assert.equal(first.pr.checks.label, "1 passed");
+  assert.equal(calls.some(call => call.args.includes("--verify")), false, "an open PR's head is not compared with HEAD");
   assert.equal((await client.current(first)).pr.number, 7);
   assert.equal(calls.filter(c => c.program === "gh").length, 1, "watch/timer refresh does not poll GitHub");
   assert.ok(calls.every(c => c.cwd === "/checkout" && c.on === "vps"));
@@ -1537,7 +1569,17 @@ test("PR discovery uses gh's current branch, stays on its machine, and caches mi
   assert.equal((await client.current(null, true)).pr, null, "detached HEAD has no current PR");
   assert.equal(calls.at(-1).program, "git");
   branch = "feature"; ghError = null; answer = prFixture({ state: "MERGED" });
-  assert.equal((await client.current(null, true)).pr, null, "a merged PR is not a current open PR");
+  const merged = await client.current(null, true);
+  assert.equal(merged.pr.number, 7, "a merged PR stays reviewable");
+  assert.equal(merged.pr.headMoved, false);
+  assert.ok(calls.at(-1).args.includes("--verify") && calls.at(-1).on === "vps", "HEAD is read on the checkout's machine");
+  head = "c".repeat(40);
+  const moved = await client.current(merged);
+  assert.equal(moved.pr.headMoved, true, "a commit after the merge is noticed without asking GitHub");
+  assert.equal(calls.at(-1).program, "git");
+  assert.equal(await client.current(moved), moved, "an unchanged HEAD keeps the cached result");
+  answer = prFixture({ state: "CLOSED" });
+  assert.equal((await client.current(null, true)).pr.headMoved, true);
 });
 
 test("a branch switch during PR metadata loading cannot return the old branch's PR", async () => {
@@ -1552,10 +1594,11 @@ test("a branch switch during PR metadata loading cannot return the old branch's 
   await assert.rejects(client.current(null), /branch changed/);
 });
 
-test("PR scope saves drafts before entry, pins endpoints, and clears the comparison when the PR merges", async () => {
+test("PR scope saves drafts before entry, pins endpoints, and keeps the comparison when the PR merges", async () => {
   const pr = prFixture();
+  let head = pr.headRefOid;
   const { view, cx, drain } = await modules({ exec: async (program, args) => ({ code: 0, stdout: program === "gh" ? JSON.stringify(pr)
-    : args.includes("symbolic-ref") ? "feature\n" : args.includes("remote") ? "origin\n" : "/checkout\n" }) });
+    : args.includes("symbolic-ref") ? "feature\n" : args.includes("remote") ? "origin\n" : args.includes("--verify") ? `${head}\n` : "/checkout\n" }) });
   view.pullRequests.reset({ cwd: view.folder, on: view.on });
   let saves = 0;
   view.client.saveDraft = async () => { saves++; return { reviewId: view.reviewId, revision: 2 }; };
@@ -1572,15 +1615,23 @@ test("PR scope saves drafts before entry, pins endpoints, and clears the compari
   assert.equal(view.intent, null);
   assert.equal(view.files.length, 1);
   const openReads = reads.length;
+  view.prTab = "changes";
   pr.state = "MERGED";
   view.refresh(cx);
   await drain();
   assert.equal(view.pullRequests.loading, false);
-  assert.equal(view.pullRequests.previous.branch, "feature", "absence is a completed lookup, not initial loading");
-  assert.equal(view.pullRequest, null);
-  assert.equal(view.files.length, 0);
+  assert.equal(view.pullRequest.state, "MERGED");
+  assert.equal(view.pullRequest.headMoved, false);
+  assert.equal(view.prTab, "changes", "the same PR keeps its tab when it merges");
+  assert.equal(view.files.length, 1);
   assert.equal(view.error, null);
-  assert.equal(reads.length, openReads, "no comparison runs for a merged PR");
+  assert.equal(reads.at(-1).commitRef, pr.headRefOid, "the merged PR's head stays the comparison's end");
+  assert.ok(reads.length > openReads);
+  head = "c".repeat(40);
+  view.refresh(cx, true);
+  await drain();
+  assert.equal(view.pullRequest.headMoved, true);
+  assert.equal(reads.at(-1).commitRef, pr.headRefOid, "a moved branch does not move the PR comparison");
 });
 
 test("a stalled PR lookup stops loading and a retry is not overwritten by its late answer", async () => {

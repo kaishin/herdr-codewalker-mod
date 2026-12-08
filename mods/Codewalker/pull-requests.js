@@ -78,7 +78,7 @@ export class PullRequests {
       .child(div().text_size(13).font_semibold().child(pr.title))
       .child(secondary(`${pr.author?.login || "ghost"} · ${pr.headRefName} → ${pr.baseRefName} · ${pr.state?.toLowerCase() || "open"}`))
       .child(div().text_size(12).text_color(tone(pr.checks?.kind)).child(`${reviewLabel(pr)} · ${pr.checks?.label || "No checks"}`))
-      .when(pr.mergeable === "CONFLICTING", el => el.child(div().text_size(12).text_color(t.ansi1).child("This pull request has merge conflicts.")))
+      .when(pr.state === "OPEN" && pr.mergeable === "CONFLICTING", el => el.child(div().text_size(12).text_color(t.ansi1).child("This pull request has merge conflicts.")))
       .child(TextView.markdown(`pr-body-${pr.number}`, pr.body || "No description provided.").selectable(true).w_full().text_size(12).text_color(t.foreground)
         .on_link_click((url, cx) => { if (http(url)) cx.open_url(url); }))
       .when(pr.bodyTruncated, el => el.child(secondary("Description shortened. Open GitHub for the full text.")))

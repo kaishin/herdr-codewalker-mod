@@ -217,6 +217,7 @@ def main():
         # Folded, the count is the only sign of a long thread; its messages are not rendered.
         crowded = 'this.filter = "all"; this.width = 300; this.height = 900; this.threads[1] = {...this.threads[1], awaitingReply:true, messages:Array.from({length:128}, (_, i) => ({...this.threads[1].messages[0], id:`synthetic-old-${i}`}))};'
         pr = 'this.width = 368; this.height = 900; this.source = "pr"; this.prTab = "changes"; this.prBranch = "example-feature"; this.prHead = "a".repeat(40); this.prBase = "b".repeat(40); this.pullRequest = {number:7,title:"Make retries safe",url:"https://github.com/example/taskboard/pull/7",author:{login:"example"},headRefName:"example-feature",baseRefName:"main",body:"Use a stable job ID.",checks:{kind:"passed",label:"1 passed"},checksList:[{name:"Tests",state:"SUCCESS"}],reviewDecision:"APPROVED"};'
+        pr_merged = pr + ' this.pullRequest = {...this.pullRequest, state:"MERGED", headMoved:true};'
         pr_description = pr + ' this.prTab = "description";'
         pr_description_wide = pr_description + ' this.width = 1100; this.pullRequest.body = "Long PR description\\n\\n".repeat(80);'
         pr_comments = pr + '''
@@ -237,7 +238,7 @@ def main():
         pr_loading = pr_idle + ' this.pullRequests.loading = true;'
         pr_error = pr_idle + ' this.error = "Sign in to GitHub CLI";'
         pr_empty_states = (no_pr, detached, no_remote, pr_idle, pr_loading, pr_error)
-        variants = (("null", tree), ("null", picker), ("null", tree_wide), ("null", tree_error), ("null", pr), ("null", pr_description), ("null", pr_description_wide), ("null", pr_comments),
+        variants = (("null", tree), ("null", picker), ("null", tree_wide), ("null", tree_error), ("null", pr), ("null", pr_merged), ("null", pr_description), ("null", pr_description_wide), ("null", pr_comments),
                     *(("null", state) for state in pr_empty_states), ("null", expandable), ("null", expanded), ("null", cached), ("null", ""), ('"src/other.py"', ""), ("null", hover), ("null", docked), ("null", listing), ("null", history), ("null", clearing), ("null", uncertain), ("null", editing), ("null", deleting), ("null", sending), ("null", viewed), ("null", hidden), ("null", branch), ("null", commit), ("null", remote), ("null", unfolded), ("null", inside), ("null", crowded))
         for pending, extra in variants:
             (destination / "main.js").write_text(FIXTURE.replace("PENDING", pending).replace("EXTRA", extra))
@@ -245,12 +246,12 @@ def main():
                                     capture_output=True, text=True)
             assert result.returncode == 0, (extra, result.stderr)
             spec = result.stdout
-            narrow = extra in (tree, picker, tree_error, pr, expandable, docked, viewed, hidden, branch, commit, cached, remote, unfolded, inside, crowded)
+            narrow = extra in (tree, picker, tree_error, pr, pr_merged, expandable, docked, viewed, hidden, branch, commit, cached, remote, unfolded, inside, crowded)
             if extra in pr_empty_states:
                 assert 'Button "scope-pr"' in spec, "PR remains a top comparison tab"
                 assert ':id[Str("review-diff-' not in spec and ':id[Str("pr-description-' not in spec, "A branch without an open PR has no comparison or metadata"
                 assert 'Select a pull request' not in spec, "No repository-wide picker"
-                assert ('"No open pull request"' in spec) == (extra in (no_pr, detached)), "Only a completed lookup can report an absent PR"
+                assert ('"No pull request"' in spec) == (extra in (no_pr, detached)), "Only a completed lookup can report an absent PR"
                 assert ('"Loading pull request…"' in spec) == (extra == pr_loading), "Only an active lookup should spin"
                 assert ('"Pull request not checked"' in spec) == (extra == pr_idle), "An unfinished but idle lookup must offer recovery"
                 assert ('"No Git remote"' in spec) == (extra == no_remote), "A checkout without a remote has its own completed state"
@@ -264,7 +265,10 @@ def main():
                     assert 'Sign in to GitHub CLI' in spec, "Lookup errors remain visible instead of claiming no PR"
                 assert "WARN" not in warnings(result.stderr), result.stderr
                 continue
-            if extra in (pr, pr_description, pr_description_wide, pr_comments):
+            if extra in (pr, pr_merged, pr_description, pr_description_wide, pr_comments):
+                merged = extra == pr_merged
+                assert (':id[Str("pr-state")]' in spec) == merged and ('"Merged"' in spec) == merged, "Only a merged or closed PR has a state badge"
+                assert (':id[Str("pr-head-moved")]' in spec) == merged, "Only a moved branch explains that Changes shows the PR"
                 check_siblings(spec, 'Button "pr-tab-description"', 'Button "pr-tab-changes"', 'Button "pr-tab-comments"')
                 frames = [next(line for line in spec.splitlines() if f':id[Str("{name}-segments")]' in line).split(')]', 1)[1]
                           for name in ("scope", "pr-tab")]
