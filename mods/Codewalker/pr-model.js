@@ -1,4 +1,6 @@
 // Read-only GitHub models adapted from herdr-git-mod (MIT, Reda Lemeden).
+import { languageOf } from "./highlight.js";
+
 export const PR_FIELDS = "number,title,url,author,headRefName,headRefOid,baseRefName,baseRefOid,isDraft,isCrossRepository,reviewDecision,updatedAt,statusCheckRollup";
 export function checksSummary(checks = []) {
   const counts = { passed: 0, failed: 0, pending: 0, skipped: 0, unknown: 0 };
@@ -46,10 +48,11 @@ const linkText = alt => (String(alt).replace(/\s+/g, " ").trim() || "image").rep
 const linkTo = (alt, url) => /^https?:\/\//i.test(url) ? `[${linkText(alt)}](<${url.replace(/[<>\s]/g, encodeURIComponent)}>)` : linkText(alt);
 const reviewStates = { APPROVED: "Approved", CHANGES_REQUESTED: "Changes requested", COMMENTED: "Review", DISMISSED: "Dismissed review" };
 const byDate = (a, b) => String(a.createdAt ?? "").localeCompare(String(b.createdAt ?? ""));
+const newestFirst = (a, b) => byDate(b, a);
 const lineNumber = line => Number.isInteger(line) && line > 0 ? line : null;
 
 function comment(item, kind, review) {
-  const body = imagesAsText(item.body);
+  const body = githubMarkdown(item.body);
   return { id: `${kind}-${item.id}`, author: item.author || "ghost", url: item.url, createdAt: item.createdAt,
     body: body.slice(0, 12000), shortened: body.length > 12000 || item.body?.length > 12000, review };
 }
@@ -57,7 +60,7 @@ function comment(item, kind, review) {
 export function normalizePRComments(conversation, reviews, inline) {
   const top = [...conversation.map(item => comment(item, "comment")),
     ...reviews.filter(item => item.body?.trim() && item.createdAt && item.state !== "PENDING")
-      .map(item => comment(item, "review", reviewStates[item.state] || "Review"))].sort(byDate);
+      .map(item => comment(item, "review", reviewStates[item.state] || "Review"))].sort(newestFirst);
   const threads = new Map(), roots = new Map(inline.filter(item => item.in_reply_to_id == null).map(item => [item.id, item]));
   for (const item of [...inline].sort(byDate)) {
     const id = item.in_reply_to_id ?? item.id, root = roots.get(id);
@@ -72,13 +75,74 @@ export function normalizePRComments(conversation, reviews, inline) {
     if (item === root) threads.get(id).messages.unshift(message);
     else threads.get(id).messages.push(message);
   }
-  return { top, inline: [...threads.values()].sort((a, b) => byDate(a.messages[0], b.messages[0])) };
+  // Newest first: conversation by date, threads by their latest message. A
+  // thread's own messages stay oldest first, so it reads as a conversation.
+  return { top, inline: [...threads.values()].sort((a, b) => newestFirst(a.messages.at(-1), b.messages.at(-1))) };
 }
 
-export function imagesAsText(markdown) {
-  return String(markdown || "").split(/(^ {0,3}(?:```|~~~)[^\n]*\n[\s\S]*?(?:^ {0,3}(?:```|~~~)[ \t]*$|(?![\s\S])))/m).map((part, i) => i % 2 ? part : part
+// Inline code is kept as written; HTML is converted only in the text around it.
+function outsideInlineCode(text, convert) {
+  let out = "", at = 0;
+  for (const m of text.matchAll(/(`+)(?!`).*?[^`]\1(?!`)/g)) { out += convert(text.slice(at, m.index)) + m[0]; at = m.index + m[0].length; }
+  return out + convert(text.slice(at));
+}
+
+const anchorText = html => html.replace(/<[^>]*>/g, "").replace(/\s+/g, " ").trim();
+
+// GitHub's HTML in Markdown, as Markdown that TextView renders. Images become
+// links (TextView draws no images). Links become Markdown links. A details
+// block shows its summary in bold and its body; it does not fold. Paragraph
+// and div wrappers go, so the Markdown inside them renders. HTML comments go.
+// Simple code, bold and italic tags become Markdown.
+// Code fences and inline code are kept as written.
+export function githubMarkdown(markdown) {
+  return String(markdown || "").split(/(^ {0,3}(?:```|~~~)[^\n]*\n[\s\S]*?(?:^ {0,3}(?:```|~~~)[ \t]*$|(?![\s\S])))/m).map((part, i) => i % 2 ? part : outsideInlineCode(part
+    .replace(/<!--[\s\S]*?(?:-->|$)/g, ""), text => text
     .replace(/<a\s[^>]*>\s*(<img\b[^>]*>)\s*<\/a>/gi, (link, img) => linkTo(attr(img, "alt"), attr(link, "href") || attr(img, "src")))
     .replace(/<img\b[^>]*>/gi, img => linkTo(attr(img, "alt"), attr(img, "src")))
     .replace(/\[!\[([^\]]*)\]\(\s*<?[^)\s>]*>?(?:\s+"[^"]*")?\s*\)\]\(\s*<?([^)\s>]*)>?(?:\s+"[^"]*")?\s*\)/g, (_m, alt, href) => linkTo(alt, href))
-    .replace(/!\[([^\]]*)\]\(\s*<?([^)\s>]*)>?(?:\s+"[^"]*")?\s*\)/g, (_m, alt, src) => linkTo(alt, src))).join("");
+    .replace(/!\[([^\]]*)\]\(\s*<?([^)\s>]*)>?(?:\s+"[^"]*")?\s*\)/g, (_m, alt, src) => linkTo(alt, src))
+    .replace(/<a\s[^>]*>([\s\S]*?)<\/a>/gi, (link, inner) => {
+      const href = attr(link, "href"), label = anchorText(inner);
+      return /^https?:\/\//i.test(href) ? linkTo(label || href, href) : label;
+    })
+    .replace(/<summary\b[^>]*>([\s\S]*?)<\/summary>/gi, (_m, inner) => anchorText(inner) ? `\n\n**${anchorText(inner).replace(/\*/g, "\\*")}**\n\n` : "\n\n")
+    .replace(/<\/?(?:details|p|div)\b[^>]*>/gi, "\n\n")
+    // Simple inline tags, when they hold one line of plain text.
+    .replace(/<code>([^<`\n]+)<\/code>/gi, "`$1`")
+    .replace(/<(b|strong)>([^<*\n]+)<\/\1>/gi, "**$2**")
+    .replace(/<(i|em)>([^<_\n]+)<\/\1>/gi, "_$2_")
+    .replace(/\n{3,}/g, "\n\n"))).join("");
+}
+
+
+// Fence info words GitHub accepts, as the file extensions the diff colors use.
+const FENCE_ALIAS = { javascript: "js", typescript: "ts", python: "py", rust: "rs", ruby: "rb", kotlin: "kt", shell: "sh", golang: "go",
+  "objective-c": "m", objc: "m", objectivec: "m", csharp: "cs", "c#": "cs", "c++": "cpp", markdown: null, md: null, diff: null };
+export function fenceLanguage(info) {
+  const tag = String(info || "").trim().split(/\s+/)[0].toLowerCase();
+  if (!tag || FENCE_ALIAS[tag] === null) return null;
+  return languageOf(tag === "dockerfile" || tag === "makefile" ? tag : `x.${FENCE_ALIAS[tag] ?? tag}`);
+}
+
+// Splits a body into Markdown and the top-level code fences the diff colors
+// can color. Other fences, and fences inside lists or quotes, stay Markdown.
+export function bodySegments(markdown) {
+  const lines = String(markdown || "").split("\n"), segments = [];
+  let text = [];
+  const flush = () => { if (text.join("").trim()) segments.push({ text: text.join("\n") }); text = []; };
+  for (let i = 0; i < lines.length; i++) {
+    const open = /^(`{3,}|~{3,})(.*)$/.exec(lines[i]);
+    if (!open || (open[1][0] === "`" && open[2].includes("`"))) { text.push(lines[i]); continue; }
+    const closing = new RegExp(`^ {0,3}${open[1][0] === "`" ? "`" : "~"}{${open[1].length},}[ \\t]*$`);
+    let end = i + 1;
+    while (end < lines.length && !closing.test(lines[end])) end++;
+    const lang = fenceLanguage(open[2]);
+    if (!lang) { text.push(...lines.slice(i, end + 1)); i = end; continue; }
+    flush();
+    segments.push({ code: lines.slice(i + 1, end).join("\n"), lang, label: open[2].trim().split(/\s+/)[0] });
+    i = end;
+  }
+  flush();
+  return segments;
 }

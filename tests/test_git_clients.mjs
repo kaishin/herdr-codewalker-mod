@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { HistoryClient } from "../mods/Codewalker/history-client.js";
 import { PullRequestClient } from "../mods/Codewalker/pr-client.js";
+import { githubMarkdown, bodySegments, fenceLanguage } from "../mods/Codewalker/pr-model.js";
 
 function readers(execute, cwd) {
   const where = { cwd, on: "build" };
@@ -58,15 +59,16 @@ test("a checkout without a remote completes PR discovery without calling GitHub"
   assert.deepEqual(await client.current(null), { branch: "main", pr: null, reason: "no-remote" });
 });
 
-test("PR comments read all three GitHub collections on the checkout machine and keep inline replies in their thread", async () => {
+test("PR comments read all three GitHub collections on the checkout machine, newest first, and keep inline replies in their thread", async () => {
   const at = hour => `2026-01-02T${hour}:00:00Z`;
   const api = {
     "issues/42/comments": [{ id: 8, author: "sam", body: "Thanks!", createdAt: at("13") }],
     "pulls/42/reviews": [{ id: 8, author: "lee", body: "One question below.", state: "COMMENTED", createdAt: at("11") },
       { id: 9, body: "", state: "APPROVED", createdAt: at("10") }, { id: 10, body: "Unsent", state: "PENDING" }],
-    "pulls/42/comments": [{ id: 2, in_reply_to_id: 1, body: "Done.", createdAt: at("12") },
+    "pulls/42/comments": [{ id: 2, in_reply_to_id: 1, body: "Done.", createdAt: at("15") },
       { id: 1, path: "src/queue.js", original_start_line: 20, original_line: 24, body: "Check the ID.", createdAt: at("11") },
-      { id: 3, in_reply_to_id: 99, path: "src/config.js", subject_type: "file", body: "Reply to a deleted comment.", createdAt: at("14") }],
+      { id: 3, in_reply_to_id: 99, path: "src/config.js", subject_type: "file", body: "Reply to a deleted comment.", createdAt: at("14") },
+      { id: 4, path: "src/worker.js", line: 7, body: "Rename this.", createdAt: at("12") }],
   };
   const remaining = new Set(Object.keys(api));
   const client = new PullRequestClient(async (program, args, where) => {
@@ -84,11 +86,12 @@ test("PR comments read all three GitHub collections on the checkout machine and 
   await assert.rejects(invalid, /valid pull request address/);
   const { top, inline } = await client.comments("https://github.example.com/upstream/queue/pull/42");
   assert.equal(remaining.size, 0);
-  assert.deepEqual(top.map(message => [message.id, message.body]), [["review-8", "One question below."], ["comment-8", "Thanks!"]]);
+  assert.deepEqual(top.map(message => [message.id, message.body]), [["comment-8", "Thanks!"], ["review-8", "One question below."]]);
+  // queue.js started first but has the latest reply, so it leads; worker.js has the oldest activity.
   assert.deepEqual(inline.map(thread => [thread.path, thread.start, thread.line, thread.note]), [
-    ["src/queue.js", 20, 24, "Outdated line"], ["src/config.js", null, null, "File comment"],
+    ["src/queue.js", 20, 24, "Outdated line"], ["src/config.js", null, null, "File comment"], ["src/worker.js", null, 7, null],
   ]);
-  assert.deepEqual(inline.map(thread => thread.messages.map(message => message.body)), [["Check the ID.", "Done."], ["Reply to a deleted comment."]]);
+  assert.deepEqual(inline.map(thread => thread.messages.map(message => message.body)), [["Check the ID.", "Done."], ["Reply to a deleted comment."], ["Rename this."]]);
 });
 
 test("an error after successful discovery cannot select the non-worktree state", async () => {
@@ -98,4 +101,49 @@ test("an error after successful discovery cannot select the non-worktree state",
   for (const read of readers(execute, "/checkout")) {
     await assert.rejects(read, e => e.message === message && e.code !== "not_worktree");
   }
+});
+
+test("GitHub HTML becomes Markdown TextView renders, but never inside code", () => {
+  const body = [
+    "<!-- bot state `x` -->See <a href=\"https://x.io/a\">the <b>docs</b></a>, <a href=\"javascript:alert(1)\">bad</a> and <a name=\"top\"></a>`<a href=\"https://y\">kept</a>`.",
+    "<details><summary>More *info*</summary>",
+    "",
+    "Body",
+    "</details>",
+    "<p align=\"center\"><a href=\"https://i/full.png\"><img src=\"https://i/x.png\" alt=\"Shot\"></a></p>",
+    "```html",
+    "<a href=\"https://z\">fenced</a>",
+    "```",
+  ].join("\n");
+  assert.equal(githubMarkdown(body), [
+    "See [the docs](<https://x.io/a>), bad and `<a href=\"https://y\">kept</a>`.",
+    "",
+    "**More \\*info\\***",
+    "",
+    "Body",
+    "",
+    "[Shot](<https://i/full.png>)",
+    "",
+    "```html",
+    "<a href=\"https://z\">fenced</a>",
+    "```",
+  ].join("\n"));
+  assert.equal(githubMarkdown("<code>a.b</code>, <B>bold</B>, <em>it</em>, <b>with <i>nested</i></b>"), "`a.b`, **bold**, _it_, <b>with _nested_</b>");
+});
+
+test("only top-level fences in a language the diff colors leave the Markdown", () => {
+  assert.equal(fenceLanguage("Swift"), "swift");
+  assert.equal(fenceLanguage("typescript title=a.ts"), "js");
+  assert.equal(fenceLanguage("dockerfile"), "sh");
+  for (const info of ["", "diff", "suggestion", "markdown", "text"]) assert.equal(fenceLanguage(info), null, info);
+  const body = "Intro\n```swift\nlet x = 1\n\nlet y = 2\n```\n- item\n  ```js\n  a\n  ```\n```suggestion\nfoo\n```\n~~~python title\nprint(1)\n~~~~\nend\n````ts\nunclosed\n```";
+  assert.deepEqual(bodySegments(body), [
+    { text: "Intro" },
+    { code: "let x = 1\n\nlet y = 2", lang: "swift", label: "swift" },
+    { text: "- item\n  ```js\n  a\n  ```\n```suggestion\nfoo\n```" },
+    { code: "print(1)", lang: "python", label: "python" },
+    { text: "end" },
+    { code: "unclosed\n```", lang: "js", label: "ts" },
+  ]);
+  assert.deepEqual(bodySegments("No code"), [{ text: "No code" }]);
 });

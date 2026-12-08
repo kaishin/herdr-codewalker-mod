@@ -7,7 +7,7 @@ generated: { by: "pi/1.8.0", at: "2026-12-07T19:16:32Z" }
 sources:
   - resource: "Repository worktree: mods/Codewalker/history.js, history-client.js, history-model.js, lanes.js, main.js, scripts/check-ui.py, scripts/preview.py"
     title: "Unified History controls, read-only Git discovery, native graph and preview scenes"
-  - resource: "Repository worktree: mods/Codewalker/pr-client.js, pr-model.js, pull-requests.js, pr-comments.js, main.js, client.js, backend.py, scripts/preview.py, okf/preview-assets/fixture.js"
+  - resource: "Repository worktree: mods/Codewalker/pr-client.js, pr-model.js, pull-requests.js, pr-comments.js, pr-body.js, main.js, client.js, backend.py, scripts/preview.py, okf/preview-assets/fixture.js"
     title: "Current-branch PR comparison implementation and synthetic preview"
   - resource: "Git revision febd5e0a69ca81d65d9ea3c0f593af824532c7d1, file docs/preview.md"
     title: "Original preview.md before OKF migration"

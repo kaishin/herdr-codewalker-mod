@@ -225,7 +225,7 @@ def main():
           this.pullRequests.comments.select(this.pullRequest.url);
           const url = this.pullRequest.url;
           this.pullRequests.comments.data = {
-            top: [{id:"comment-1",author:"example",body:"A top-level question",url:`${url}#issuecomment-1`}],
+            top: [{id:"comment-1",author:"example",body:"A top-level question\\n```swift\\nlet retries = 3 // cap\\n```\\nAfter the code",url:`${url}#issuecomment-1`}],
             inline: [{id:2,path:"src/queue.py",start:12,line:16,note:"Outdated line",messages:[
               {id:"inline-2",author:"reviewer",body:"An inline question",url:`${url}#discussion_r2`},
               {id:"inline-3",author:"example",body:"An inline reply",url:`${url}#discussion_r3`},
@@ -290,6 +290,8 @@ def main():
                                      'A top-level question', 'An inline question', 'An inline reply'):
                         assert expected in spec, expected
                     assert 'Open reviewer’s comment on GitHub' in spec
+                    assert 'Button "pr-comment-body-comment-1-1-copy"' in spec and '"swift"' in spec, "A known-language fence has its label and Copy"
+                    assert '"After the code"' in spec or 'After the code' in spec, "Markdown after a fence still renders"
                     assert "WARN" not in warnings(result.stderr), result.stderr
                     continue
                 if description:

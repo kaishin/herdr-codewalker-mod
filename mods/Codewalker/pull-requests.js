@@ -1,9 +1,10 @@
 import { div } from "gpui-kit";
-import { h_flex, v_flex, TextView } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { theme } from "herdr";
 import { PullRequestClient } from "./pr-client.js";
 import { PullRequestComments } from "./pr-comments.js";
 import { reviewLabel } from "./pr-model.js";
+import { prBody } from "./pr-body.js";
 
 const LOOKUP_TIMEOUT_MS = 30_000;
 const http = url => /^https:\/\//i.test(url || "");
@@ -79,8 +80,7 @@ export class PullRequests {
       .child(secondary(`${pr.author?.login || "ghost"} · ${pr.headRefName} → ${pr.baseRefName} · ${pr.state?.toLowerCase() || "open"}`))
       .child(div().text_size(12).text_color(tone(pr.checks?.kind)).child(`${reviewLabel(pr)} · ${pr.checks?.label || "No checks"}`))
       .when(pr.state === "OPEN" && pr.mergeable === "CONFLICTING", el => el.child(div().text_size(12).text_color(t.ansi1).child("This pull request has merge conflicts.")))
-      .child(TextView.markdown(`pr-body-${pr.number}`, pr.body || "No description provided.").selectable(true).w_full().text_size(12).text_color(t.foreground)
-        .on_link_click((url, cx) => { if (http(url)) cx.open_url(url); }))
+      .child(prBody(host, `pr-body-${pr.number}`, pr.body || "No description provided."))
       .when(pr.bodyTruncated, el => el.child(secondary("Description shortened. Open GitHub for the full text.")))
       .when(Boolean(pr.checksList?.length), el => el.child(v_flex().gap(6)
         .child(div().text_size(12).font_semibold().child("Checks"))

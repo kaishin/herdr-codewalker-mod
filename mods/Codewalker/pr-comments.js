@@ -1,7 +1,8 @@
 import { div } from "gpui-kit";
-import { h_flex, v_flex, TextView } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import { theme } from "herdr";
 import { timestamp } from "./model.js";
+import { prBody } from "./pr-body.js";
 
 const PAGE = 30;
 const LOAD_TIMEOUT_MS = 30_000;
@@ -47,7 +48,6 @@ export class PullRequestComments {
   }
 
   message(host, message) {
-    const t = theme();
     return v_flex().id(`pr-comment-${message.id}`).min_w(0).gap(5).py(7)
       .child(h_flex().min_w(0).items_center().flex_wrap().gap(6)
         .child(div().min_w(0).text_size(12).font_semibold().child(message.author))
@@ -56,8 +56,7 @@ export class PullRequestComments {
         .child(div().flex_1())
         .when(https(message.url), el => el.child(host.button(`pr-comment-link-${message.id}`, "GitHub", cx => cx.open_url(message.url),
           { small: true, tooltip: `Open ${message.author}’s comment on GitHub` }))))
-      .child(TextView.markdown(`pr-comment-body-${message.id}`, message.body).raw_html(false).selectable(true).w_full().text_size(12).text_color(t.foreground)
-        .on_link_click((url, cx) => { if (https(url)) cx.open_url(url); }))
+      .child(prBody(host, `pr-comment-body-${message.id}`, message.body))
       .when(message.shortened, el => el.child(secondary("Open GitHub to read the full comment.")));
   }
 

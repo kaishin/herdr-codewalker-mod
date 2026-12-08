@@ -3,6 +3,8 @@
 ## 2026-12-08
 
 - **Change**: The docked panel follows focus from a timer after render, not from `cx.spawn` in render. `cx.spawn` runs its body at once, still in render, where `cx.notify()` throws. That stopped every PR lookup after a focus change until the 30-second timeout.
+- **Change**: PR descriptions and comments share `pr-body.js`. Raw HTML now renders in comments too. `githubMarkdown` (was `imagesAsText`) converts links, simple inline tags, `<details>` summaries, wrappers and HTML comments, but never code. Top-level fences in a known language use the diff's colors and a Copy button. Images are still links: TextView draws no images and `image()` reads only app files.
+- **Decision**: GitHub comments are newest first. Threads sort by their latest message; a thread's messages stay oldest first.
 - **Decision**: Merged and closed PRs stay reviewable, with a **Merged** or **Closed** badge. For them only, a local HEAD check shows a note when the branch changed after the PR. The empty state is now **No pull request**.
 
 ## 2026-11-25

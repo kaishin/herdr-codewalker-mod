@@ -1,4 +1,4 @@
-import { PR_FIELDS, slimPR, imagesAsText, normalizePRComments, prLocation, prProblem } from "./pr-model.js";
+import { PR_FIELDS, slimPR, githubMarkdown, normalizePRComments, prLocation, prProblem } from "./pr-model.js";
 import { worktreeRoot } from "./git-worktree.js";
 
 // Emit one compact JSON object per line across all pages. Do not send large
@@ -78,7 +78,7 @@ export class PullRequestClient {
       // gh prefers the branch's open PR, else its latest merged or closed one.
       if (!pr) return { branch, pr: null };
       if (!prLocation(pr.url) || ![pr.baseRefOid, pr.headRefOid].every(oid => /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(oid || ""))) throw new Error("GitHub did not return a PR address and full base/head commit IDs.");
-      const body = imagesAsText(pr.body);
+      const body = githubMarkdown(pr.body);
       return await this.withHead({ branch, pr: { ...slimPR(pr), body: body.slice(0, 12000), bodyTruncated: body.length > 12000,
         checksList: (pr.statusCheckRollup || []).map(c => ({ name: c.name || c.context || "Check", state: c.conclusion || c.state || c.status || "UNKNOWN", url: c.detailsUrl || c.targetUrl })) } });
     } catch (error) {
