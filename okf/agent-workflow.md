@@ -159,7 +159,7 @@ When asked, use `file-view` with the common mutation envelope and `{scope, base,
 
 ## Feedback the reviewer sends you
 
-**Send** in Review pastes a message into your terminal: one `###` section per discussion with its path, lines, thread ID, code and messages, then one command: `python3 <helper> skill --repo <checkout>`. It prints how to answer in a thread (rules and a reply/edit/delete recipe, with the paths filled in). `skill` needs no review and returns Markdown, not JSON. Act on the comments. Answer in the thread when it says `reply in thread required` (also when you answer in chat), then continue. The reviewer's later sends contain only new comments.
+**Send** in Review pastes a message into your terminal: one `###` section per discussion with its path, lines, thread ID, code and messages, then, only when a discussion says `reply in thread required`, one command: `python3 <helper> skill --repo <checkout>`. It prints how to answer in a thread (rules and a reply/edit/delete recipe, with the paths filled in). `skill` needs no review and returns Markdown, not JSON. Act on the comments. Answer in the thread when it says `reply in thread required` (also when you answer in chat), then continue. The reviewer's later sends contain only new comments.
 
 ## Show Review to the reviewer
 

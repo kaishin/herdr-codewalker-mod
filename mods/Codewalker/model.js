@@ -156,7 +156,8 @@ export function unconfirmedTargets(threads) {
 export const quote = text => `'${String(text).replaceAll("'", "'\\''")}'`;
 
 // The text pasted into the agent: each discussion with its code and messages,
-// then the command that prints how to answer in a thread.
+// then, only when a discussion asks for a reply in its thread, the command that
+// prints how to answer there.
 export function sendText({ items, root, branch, helper, note }) {
   const lines = [`Code review feedback from Codewalker for ${root}${branch ? ` (branch ${branch})` : ""}: ${items.length} ${items.length === 1 ? "discussion" : "discussions"}.`];
   if (note?.trim()) lines.push("", note.trim());
@@ -184,9 +185,9 @@ export function sendText({ items, root, branch, helper, note }) {
     }
   }
   // How to answer lives in the helper's `skill` output, so the paste stays short.
-  lines.push("", "---");
-  for (const [id, title] of walkthroughs) lines.push(`Your step text in walkthrough "${title}" is not repeated above. Read it with: python3 ${quote(helper)} --repo ${quote(root)} walkthrough --walkthrough ${id} --json`);
-  lines.push(`Before you act, read how to answer in these threads: python3 ${quote(helper)} skill --repo ${quote(root)}`);
+  const footer = [...walkthroughs].map(([id, title]) => `Your step text in walkthrough "${title}" is not repeated above. Read it with: python3 ${quote(helper)} --repo ${quote(root)} walkthrough --walkthrough ${id} --json`);
+  if (items.some(({ thread }) => thread.awaitingReply === true)) footer.push(`Before you act, read how to answer in these threads: python3 ${quote(helper)} skill --repo ${quote(root)}`);
+  if (footer.length) lines.push("", "---", ...footer);
   return lines.join("\n");
 }
 

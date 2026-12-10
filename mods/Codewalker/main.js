@@ -1657,10 +1657,7 @@ export default class Codewalker extends View {
         .child(section("Note"))
         .child(div().mx(14).h(28).px(8).rounded(6).bg(t.background).border_1().border_color(t.input).cursor_text().on_mouse_down("left", stop)
           .child(Input.new(this.sendNote).h_full().text_size(12).text_color(t.foreground)))
-        .child(section(text ? `Message · ${(bytes / 1024).toFixed(1)} KB` : "Message"))
-        .when(bytes > SEND_WARN_BYTES, el => el.child(div().px(14).pb(6).text_size(11).text_color(t.blocked).child("Long message: agents read it all at once. Consider resolving or sending fewer discussions.")))
-        .child(div().mx(14).px(10).py(8).rounded(6).bg(t.surface).border_1().border_color(t.border).font_family(settings().font_family).text_size(11).text_color(t.muted)
-          .child(text || "Nothing to send.")))
+        .when(bytes > SEND_WARN_BYTES, el => el.child(div().px(14).pt(8).text_size(11).text_color(t.blocked).child(`Long message (${(bytes / 1024).toFixed(1)} KB): agents read it all at once. Consider resolving or sending fewer discussions.`))))
       .child(h_flex().flex_none().px(14).py(10).gap(8).items_center().border_t(1).border_color(t.border)
         .child(this.sendNotice?.error ? this.errorRow("send-error", this.sendNotice.error, this.sendNotice.diagnostic).flex_1().min_w(0).text_size(11)
           : div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(this.sendNotice?.state === "sending"

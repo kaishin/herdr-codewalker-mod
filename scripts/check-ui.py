@@ -358,9 +358,9 @@ def main():
                 print(warnings(result.stderr).strip())
                 continue
             if extra == sending:
-                # The exact text to paste, agent choice, and a Send that waits for a ready agent.
-                assert ':id[Str("review-send")]' in spec and 'Button "send-to-agent"' in spec, "Send view shows its preview and Send"
-                assert "thread synthetic-thread" in spec and "Synthetic fixture: why change this value?" in spec, "The preview is the exact message"
+                # Agent choice and a Send that waits for a ready agent; the message itself is not shown.
+                assert ':id[Str("review-send")]' in spec and 'Button "send-to-agent"' in spec, "Send view shows the agent picker and Send"
+                assert "thread synthetic-thread" not in spec, "The Send view does not preview the message"
                 assert "WARN" not in warnings(result.stderr), result.stderr
                 print(warnings(result.stderr).strip())
                 continue
@@ -479,8 +479,9 @@ def main():
                 assert '"Loading walkthrough…"' in spec, "A walkthrough loads before it shows"
                 continue
             if name == "send":
-                assert ':id[Str("review-send")]' in spec and 'Walkthrough \\"How retries became safe\\", step 2 of 3' in spec, "Send names the walkthrough step"
-                assert "is not repeated above" in spec and "what if the payload has no ID?" in spec, "Send pastes the replies, not the agent's own step"
+                # The pasted text (replies, not the agent's own step) is covered by tests/test_ui.mjs.
+                assert ':id[Str("review-send")]' in spec and 'Button "send-to-agent"' in spec, "Walkthrough replies open the Send view"
+                assert "is not repeated above" not in spec and "what if the payload has no ID?" not in spec, "The Send view does not preview the message"
                 continue
             check_walkthrough_height(spec, stacked=name == "narrow")
             assert all(f'Button "walkthrough-step-{i}"' in spec for i in range(3)), f"{name}: every step is in the outline"

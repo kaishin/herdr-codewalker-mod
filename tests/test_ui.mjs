@@ -1036,7 +1036,9 @@ test("only new comments in open threads are sent, also where the code changed; a
   assert.ok(!text.includes("reply in thread required"), "no reply instruction unless asked");
   assert.match(text, /\nFix first\n/);
   assert.match(model.sendText({ items: model.sendable([threads[2]]), root: "/r", helper: "/h" }), /· thread t3 · code changed since/);
-  assert.match(text, /python3 '\/app\/it'\\''s\/backend\.py' skill --repo '\/my checkout'$/);
+  assert.ok(!text.includes(" skill --repo ") && !text.includes("---"), "no reply instructions unless a discussion asks for a reply in its thread");
+  const asked = model.sendText({ items: model.sendable([threads[0]]), root: "/my checkout", helper: "/app/it's/backend.py" });
+  assert.match(asked, /\n---\nBefore you act, read how to answer in these threads: python3 '\/app\/it'\\''s\/backend\.py' skill --repo '\/my checkout'$/);
   assert.equal(model.utf8Bytes("aé€😀"), 1 + 2 + 3 + 4);
   // Line breaks typed in a comment stay breaks in Markdown; fenced code is untouched.
   assert.equal(model.markdownBody("a\nb\n\n- x\n- y\n```\ncode\nmore\n```\nend"), "a  \nb\n\n- x  \n- y\n```\ncode\nmore\n```\nend");
