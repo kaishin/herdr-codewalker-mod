@@ -1143,24 +1143,19 @@ export default class Codewalker extends View {
     cx.notify();
   }
 
-  // Agents in the active space. Ones working in this checkout come first,
-  // then the active tab, then the most recent.
   candidates() {
+    if (!this.root) return [];
     const f = focused(), space = f?.space ?? spaces().find(s => s.active)?.id;
-    // Only agents on the checkout's machine: its paths, helper and store exist there only.
-    return agents().filter(agent => agent.space === space && idMachine(agent.address) === this.on).map(agent => {
-      const cwd = panes().find(pane => pane.pane === agent.pane)?.cwd ?? null;
-      return { ...agent, cwd, here: Boolean(this.root && cwd && within(cwd, this.root)), sameTab: agent.tab === f?.tab };
-    }).sort((a, b) => (b.here - a.here) || (b.sameTab - a.sameTab) || (b.seq - a.seq));
+    // Exact checkout root, not a path prefix: a subfolder can be another repo.
+    const atRoot = new Set(panes().filter(pane => pane.cwd === this.root).map(pane => pane.pane));
+    const hasFocus = agent => f?.terminal ? agent.address === f.terminal : Boolean(agent.focused);
+    return agents().filter(agent => agent.space === space && idMachine(agent.address) === this.on && atRoot.has(agent.pane))
+      .sort((a, b) => (hasFocus(b) - hasFocus(a)) || ((b.tab === f?.tab) - (a.tab === f?.tab)) || (b.seq - a.seq));
   }
 
-  // The picked agent while it exists; else the focused one; else the only
-  // one in this checkout. Never a guess between several.
+  // Focus affects order, not selection. Keep the explicit choice while eligible.
   target(list = this.candidates()) {
-    const picked = list.find(agent => agent.address === this.sendTarget);
-    if (picked) return picked;
-    const here = list.filter(agent => agent.here);
-    return list.find(agent => agent.focused) ?? (here.length === 1 ? here[0] : list.length === 1 ? list[0] : null);
+    return list.find(agent => agent.address === this.sendTarget) ?? (list.length === 1 ? list[0] : null);
   }
 
   openSend(cx) {
@@ -1175,10 +1170,11 @@ export default class Codewalker extends View {
   // A lost answer stays uncertain until the person checks the agent's chat.
   // The send can wait minutes: its outcome changes this view only while the
   // same checkout is shown; otherwise a notification tells it.
-  send(cx) {
+  send(cx, shownTarget) {
     const target = this.target(), items = sendable(this.visibleThreads(), { again: this.sendAgain });
     const context = this.context(), helper = this.client.helperPath(context);
-    if (this.cachedComparison || !target || !READY.has(target.status) || !items.length || this.sending || !this.reviewId || !helper || idMachine(target.address) !== this.on) return;
+    // Recheck eligibility at the click; never send to a fallback the button did not show.
+    if (this.cachedComparison || !target || target.address !== shownTarget || !READY.has(target.status) || !items.length || this.sending || !this.reviewId || !helper) return;
     const ids = items.flatMap(item => item.messageIds), note = this.sendNote.value(), version = this.contextVersion;
     const text = sendText({ items, root: this.root, branch: this.branch, helper, note });
     const name = target.program?.name ?? target.title ?? "the agent", who = `${name} (${target.address})`;
@@ -1625,7 +1621,7 @@ export default class Codewalker extends View {
     const status = agent => READY.has(agent.status) ? ["Ready", t.idle] : agent.status === "working" ? ["Working", t.working] : agent.status === "blocked" ? ["Needs you", t.blocked] : [agent.status, t.dim];
     const why = !items.length ? (unclear ? "Nothing new. Check the unconfirmed send above." : "Nothing new to send. Comments you write are sent once.")
       : !helper ? "The review helper on that machine has not answered yet. Refresh, then come back."
-      : !target ? (list.length ? "Choose an agent." : this.on ? `No agent on ${this.on} in this space. Start one there, then come back.` : "No agent in this space. Start one, then come back.")
+      : !target ? (list.length ? "Choose an agent." : `Start an agent at the checkout root${this.on ? ` on ${this.on}` : ""}.`)
       : !ready ? `${target.program?.name ?? "The agent"} is ${status(target)[0].toLowerCase()}. Send when it is ready; prompts are never answered for you.` : "";
     const section = text => div().px(14).pt(14).pb(6).text_size(11).font_semibold().text_color(t.dim).child(text);
     return v_flex().flex_1().min_h(0).min_w(0)
@@ -1650,10 +1646,10 @@ export default class Codewalker extends View {
                 .child(div().size(14).flex_none().flex().items_center().justify_center().rounded_full().border_1().border_color(on ? t.accent : t.border)
                   .when(on, el => el.child(div().size(6).rounded_full().bg(t.accent))))
                 .child(div().flex_none().font_semibold().text_color(t.foreground).child(agent.program?.name ?? agent.app ?? "Agent"))
-                .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child([agent.tab_name, agent.here ? "" : "other folder"].filter(Boolean).join(" · ")))
+                .child(div().flex_1().min_w(0).truncate().text_size(11).text_color(t.dim).child(agent.tab_name ?? ""))
                 .child(this.pill(label, color)));
           }))
-          .when(!list.length, el => el.child(div().px(8).py(6).text_size(12).text_color(t.muted).child("No agent in this space."))))
+          .when(!list.length, el => el.child(div().px(8).py(6).text_size(12).text_color(t.muted).child("No agent at this checkout root in this space."))))
         .child(section("Note"))
         .child(div().mx(14).h(28).px(8).rounded(6).bg(t.background).border_1().border_color(t.input).cursor_text().on_mouse_down("left", stop)
           .child(Input.new(this.sendNote).h_full().text_size(12).text_color(t.foreground)))
@@ -1663,7 +1659,7 @@ export default class Codewalker extends View {
           : div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(this.sendNotice?.state === "sending"
             ? `Sending to ${this.sendNotice.name} (${this.sendNotice.target}). If someone is typing in that terminal, it waits until they stop.`
             : why || "Pastes and submits when the agent is ready. It never answers a prompt, and it waits while someone types there."))
-        .child(this.button("send-to-agent", this.sending ? "Sending…" : "Send", cx => this.send(cx), { small: true, primary: true, icon: ICON.send, enabled: !this.cachedComparison && !this.sending && ready && items.length > 0 })));
+        .child(this.button("send-to-agent", this.sending ? "Sending…" : "Send", cx => this.send(cx, target?.address), { small: true, primary: true, icon: ICON.send, enabled: !this.cachedComparison && !this.sending && ready && items.length > 0 })));
   }
 
   // Toolbar Send: shown while there is something new (or unclear) to send, and in the Send view.

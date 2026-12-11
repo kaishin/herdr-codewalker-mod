@@ -358,8 +358,10 @@ def main():
                 print(warnings(result.stderr).strip())
                 continue
             if extra == sending:
-                # Agent choice and a Send that waits for a ready agent; the message itself is not shown.
-                assert ':id[Str("review-send")]' in spec and 'Button "send-to-agent"' in spec, "Send view shows the agent picker and Send"
+                # No live checkout agents in the fixture; the message itself is not shown.
+                assert ':id[Str("review-send")]' in spec, "Send view shows the agent picker"
+                send = next(line for line in lines if 'Button "send-to-agent"' in line)
+                assert ':disabled[Bool(true)]' in send and "No agent at this checkout root in this space." in spec
                 assert "thread synthetic-thread" not in spec, "The Send view does not preview the message"
                 assert "WARN" not in warnings(result.stderr), result.stderr
                 print(warnings(result.stderr).strip())

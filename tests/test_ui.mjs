@@ -291,7 +291,7 @@ test("Send reaches only an agent on the checkout's machine and names that machin
   assert.deepEqual(view.candidates().map(a => a.address), ["vps/t7"], "the focused local agent at the same path is not offered");
   view.sendTarget = "t7";
   assert.equal(view.target().address, "vps/t7");
-  view.send(cx);
+  view.send(cx, "vps/t7");
   await drain();
   assert.deepEqual(calls.deliver, [["vps", "uncertain", "vps/t7"], ["vps", "sent", "vps/t7"]]);
   assert.equal(calls.hc[0][2], "vps/t7");
@@ -299,7 +299,7 @@ test("Send reaches only an agent on the checkout's machine and names that machin
   // Before that machine's helper has answered there is no path to give an agent: nothing is sent.
   view.on = "other";
   view.threads = [unsentThread()];
-  view.send(cx);
+  view.send(cx, "vps/t7");
   await drain();
   assert.equal(calls.hc.length, 1);
 });
@@ -850,11 +850,11 @@ const you = { kind: "human", id: "local", name: "You" };
 const unsentThread = (extra = {}) => ({ id: "t1", path: "a.txt", status: "open", awaitingReply: true, anchor: { side: "new", startLine: 2, endLine: 2, snippet: "TWO" }, messages: [{ id: "m1", actor: you, body: "Why upper case?" }], ...extra });
 const agent = (address, extra = {}) => ({ address, pane: `p-${address}`, space: "space-a", tab: "tab-a", tab_name: "1", status: "idle", program: { name: "Agent" }, seq: 1, focused: false, ...extra });
 // hcResult: what `hc send` answers (an Error: exec rejects; a function: awaited per call).
-async function sendSetup({ hcResult, agentsList, deliverFail } = {}) {
+async function sendSetup({ hcResult, agentsList = [agent("t7")], deliverFail, cwdOf = () => "/checkout" } = {}) {
   const calls = { deliver: [], hc: [], run: [], notify: [], notices: [], options: [] };
   const harness = await modules({
-    agents: () => agentsList ?? [agent("t7")],
-    panes: () => (agentsList ?? [agent("t7")]).map(a => ({ pane: a.pane, cwd: "/checkout" })),
+    agents: () => agentsList,
+    panes: () => agentsList.map(a => ({ pane: a.pane, cwd: cwdOf(a.address) })),
     focused: () => ({ space: "space-a", tab: "tab-a", pane: null, terminal: null, cwd: null }),
     exec: async (command, args, options) => {
       assert.equal(command, "hc", "Send runs hc through exec, the only call with a time limit");
@@ -874,24 +874,29 @@ async function sendSetup({ hcResult, agentsList, deliverFail } = {}) {
   return { ...harness, calls };
 }
 
-test("the send target is the focused agent, else the only one in this checkout; never a guess between several", async () => {
-  const { view } = await modules({ agents: () => [agent("t1"), agent("t2", { focused: true }), agent("t3", { space: "space-b" })],
-    panes: () => [{ pane: "p-t1", cwd: "/checkout/src" }, { pane: "p-t2", cwd: "/elsewhere" }],
-    focused: () => ({ space: "space-a", tab: "tab-a" }) });
-  assert.deepEqual(view.candidates().map(a => a.address).join(), "t1,t2", "this space only, this checkout first");
-  assert.equal(view.target().address, "t2");
-  const two = await modules({ agents: () => [agent("t1"), agent("t2")], panes: () => [{ pane: "p-t1", cwd: "/checkout" }, { pane: "p-t2", cwd: "/checkout" }], focused: () => ({ space: "space-a" }) });
-  two.view.root = "/checkout";
-  assert.equal(two.view.target(), null);
-  two.view.sendTarget = "t2";
-  assert.equal(two.view.target().address, "t2");
+test("Send offers only exact checkout matches, puts the focused agent first, and does not guess among matches", async () => {
+  const folders = { t1: "/checkout", t2: "/checkout", t3: "/checkout/src", t4: "/other", t5: "/checkout", t6: null };
+  const { view, cx, drain, calls } = await sendSetup({ cwdOf: address => folders[address], agentsList: [
+    agent("t1", { seq: 5 }), agent("t2", { focused: true, tab: "tab-b" }), agent("t3"), agent("t4"), agent("t5", { space: "space-b" }), agent("t6"),
+  ] });
+  assert.equal(view.candidates().map(a => a.address).join(), "t2,t1");
+  assert.equal(view.target(), null, "focus orders the list but does not choose for the reviewer");
+  view.sendTarget = "t1";
+  assert.equal(view.target().address, "t1", "an eligible explicit pick wins over focus");
+  folders.t1 = "/other";
+  assert.equal(view.target().address, "t2", "only a matching agent can be selected");
+  view.send(cx, "t1");
+  await drain();
+  assert.equal(calls.deliver.length + calls.hc.length, 0, "a stale click does not send to the remaining agent");
+  folders.t2 = "/other";
+  assert.equal(view.target(), null, "there is no fallback to another folder");
 });
 
 test("a send records uncertain, runs plain hc send, then records sent and focuses the agent", async () => {
   const { view, cx, drain, calls } = await sendSetup();
   view.threads.push(unsentThread({ id: "gone", path: "gone.txt", messages: [{ id: "gone-message", actor: you, body: "Historical question" }] }));
   view.openSend(cx);
-  view.send(cx);
+  view.send(cx, "t7");
   await drain();
   assert.deepEqual(calls.deliver.map(call => call[0]), ["uncertain", "sent"]);
   assert.deepEqual(calls.deliver[0].slice(1), ["m1", "t7"]);
@@ -913,23 +918,23 @@ test("a send records uncertain, runs plain hc send, then records sent and focuse
 
 test("a refused send clears the record; an unclear one keeps it uncertain; a busy agent gets nothing", async () => {
   const refused = await sendSetup({ hcResult: { code: 10, stdout: "", stderr: JSON.stringify({ error: { kind: "status_mismatch", message: "t7 is working" } }) } });
-  refused.view.send(refused.cx);
+  refused.view.send(refused.cx, "t7");
   await refused.drain();
   assert.deepEqual(refused.calls.deliver.map(call => call[0]), ["uncertain", "none"]);
   assert.equal(refused.view.sendNotice.state, "refused");
   assert.match(refused.view.sendNotice.error, /^Not sent to Agent \(t7\): t7 is working\. Nothing was typed\./);
   const unclear = await sendSetup({ hcResult: { code: 1, stdout: "", stderr: "" } });
-  unclear.view.send(unclear.cx);
+  unclear.view.send(unclear.cx, "t7");
   await unclear.drain();
   assert.deepEqual(unclear.calls.deliver.map(call => call[0]), ["uncertain"]);
   assert.equal(unclear.view.sendNotice.state, "unconfirmed");
   assert.match(unclear.view.sendNotice.error, /^No confirmation from Agent \(t7\): hc exited 1\. It may have arrived\./);
   const busy = await sendSetup({ agentsList: [agent("t7", { status: "working" })] });
-  busy.view.send(busy.cx);
+  busy.view.send(busy.cx, "t7");
   await busy.drain();
   assert.equal(busy.calls.deliver.length + busy.calls.hc.length, 0);
   const noRecord = await sendSetup({ deliverFail: "disk full" });
-  noRecord.view.send(noRecord.cx);
+  noRecord.view.send(noRecord.cx, "t7");
   await noRecord.drain();
   assert.equal(noRecord.calls.hc.length, 0, "nothing is typed unless the uncertain record is durable");
 });
@@ -949,7 +954,7 @@ test("only a send hc refused before typing clears the record; a lost answer stay
   for (const [hcResult, state, text] of cases) {
     const { view, cx, drain, calls } = await sendSetup({ hcResult });
     view.openSend(cx);
-    view.send(cx);
+    view.send(cx, "t7");
     await drain();
     assert.deepEqual(calls.deliver.map(call => call[0]), state === "refused" ? ["uncertain", "none"] : ["uncertain"], text.source);
     assert.equal(view.sendNotice.state, state);
@@ -966,7 +971,7 @@ test("an idle or done agent gets a plain send; hc's refusal of a blocked one typ
     const { view, cx, drain, calls } = await sendSetup({ agentsList: [agent("studio/t16d", { status })] });
     view.on = "studio";
     view.client.helperPath = () => "/home/studio/backend.py";
-    view.send(cx);
+    view.send(cx, "studio/t16d");
     await drain();
     assert.equal(JSON.stringify(calls.hc[0].slice(0, 3)), JSON.stringify(["send", "--json", "studio/t16d"]), status);
     assert.ok(!calls.hc[0].includes("--if") && !calls.hc[0].includes("--force"));
@@ -977,7 +982,7 @@ test("an idle or done agent gets a plain send; hc's refusal of a blocked one typ
   const { view, cx, drain, calls } = await sendSetup({ agentsList: [agent("studio/t16d", { status: "done" })], hcResult: blocked });
   view.on = "studio";
   view.client.helperPath = () => "/home/studio/backend.py";
-  view.send(cx);
+  view.send(cx, "studio/t16d");
   await drain();
   assert.deepEqual(calls.deliver.map(call => call[0]), ["uncertain", "none"]);
   assert.equal(view.sendNotice.error, "Not sent to Agent (studio/t16d): t16d is blocked (permission). Nothing was typed.");
@@ -989,13 +994,13 @@ test("a send shows Sending while hc waits, and an answer after the checkout chan
   const { view, cx, drain, calls } = await sendSetup({ hcResult: () => answers[call++].promise });
   view.sendNote.set_value("Fix first");
   view.openSend(cx);
-  view.send(cx);
+  view.send(cx, "t7");
   await settle();
   assert.equal(view.sending, true);
   assert.deepEqual({ ...view.sendNotice }, { state: "sending", target: "t7", name: "Agent" });
   view.openSend(cx);
   assert.equal(view.sendNotice?.state, "sending", "reopening Send keeps showing the send in progress");
-  view.send(cx);
+  view.send(cx, "t7");
   assert.equal(calls.hc.length, 1, "no second send while one waits");
   view.resetContext();
   answers[0].resolve({ code: 0, stdout: "{}", stderr: "" });
@@ -1008,7 +1013,7 @@ test("a send shows Sending while hc waits, and an answer after the checkout chan
   assert.equal(view.sendNotice, null);
   assert.equal(view.sending, false);
   Object.assign(view, { root: "/checkout", reviewId: "review-a", files: [{ path: "a.txt" }], threads: [unsentThread()] }); // The next checkout loaded.
-  view.send(cx);
+  view.send(cx, "t7");
   await settle();
   assert.equal(calls.hc.length, 2);
   view.resetContext();
@@ -1288,7 +1293,7 @@ test("cached mode failures keep the diff readable but cannot send stale comments
   fail = true;
   view.applySource("uncommitted", cx);
   view.target = () => ({ address: "t1", status: "idle" });
-  view.send(cx);
+  view.send(cx, "t1");
   view.setViewed(true, cx);
   view.setStatus(view.threads[0], cx);
   view.begin({ side: "new", startLine: 1, endLine: 1 }, cx);
