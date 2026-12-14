@@ -2252,3 +2252,90 @@ test("PR discovery and walkthrough reads use the same no-worktree state", async 
   assert.equal(view.outsideWorktree, true);
   assert.equal(view.error, null);
 });
+
+test("discard all and per-file require confirmation, check freshness, and protect open drafts", async () => {
+  const calls = [];
+  let refreshed = 0;
+  const fileA = { path: "a.txt", status: "M", rawStatus: "modified", diffFingerprint: "fp-a" };
+  const fileB = { path: "b.txt", status: "A", rawStatus: "untracked", diffFingerprint: "fp-b" };
+  const { view, cx, drain } = await modules({ client: {
+    discardChanges: async (context, options) => { calls.push({ context, options }); return { reviewId: "review-a", discarded: { all: Boolean(options.all), paths: options.all ? ["a.txt", "b.txt"] : [options.path] } }; },
+    review: async () => { refreshed++; return { ...review(), files: [], threads: [] }; },
+  } });
+  view.files = [fileA, fileB];
+  view.rowsFingerprint = "fp-a";
+  view.rowsSnapshot = "snapshot-a";
+
+  // Open non-empty composer blocks discard and preserves text.
+  view.requestDiscard(null, cx);
+  assert.equal(view.discardAttempt, null);
+  assert.equal(view.composer.value(), "Human question");
+  assert.match(view.error, /Close the composer/i);
+
+  // Empty composer closes cleanly and opens per-file confirmation.
+  view.composer.set_value("");
+  view.requestDiscard(fileA, cx);
+  assert.equal(view.intent, null);
+  assert.equal(view.discardAttempt.all, false);
+  assert.equal(view.discardAttempt.path, "a.txt");
+  assert.equal(calls.length, 0, "first click only asks");
+
+  // A changed file fingerprint invalidates the pending confirmation.
+  view.files = [{ ...fileA, diffFingerprint: "fp-a-new" }, fileB];
+  view.confirmDiscard(cx);
+  assert.equal(view.discardAttempt, null);
+  assert.equal(calls.length, 0);
+  assert.match(view.error, /file changed/i);
+
+  // Fresh per-file discard runs and clears the discarded file.
+  view.rowsFingerprint = "fp-a-new";
+  view.requestDiscard(view.files[0], cx);
+  view.confirmDiscard(cx);
+  await drain();
+  assert.equal(calls.length, 1);
+  assert.deepEqual({ ...calls[0].options }, { path: "a.txt", snapshotId: "snapshot-a", diffFingerprint: "fp-a-new" });
+  assert.equal(view.discardAttempt, null);
+  assert.equal(refreshed, 1);
+
+  // Wholesale discard checks snapshotId freshness and clears all files.
+  view.files = [fileA, fileB];
+  view.snapshotId = "snapshot-c";
+  view.requestDiscard(null, cx);
+  assert.equal(view.discardAttempt.all, true);
+  assert.equal(view.discardAttempt.untracked, 1);
+  view.snapshotId = "snapshot-d";
+  view.confirmDiscard(cx);
+  assert.equal(view.discardAttempt, null);
+  assert.equal(calls.length, 1, "stale snapshot blocks wholesale discard");
+  view.requestDiscard(null, cx);
+  view.confirmDiscard(cx);
+  await drain();
+  assert.equal(calls.length, 2);
+  assert.deepEqual({ ...calls[1].options }, { all: true, snapshotId: "snapshot-d" });
+  assert.equal(view.files.length, 0);
+
+  // Non-uncommitted scopes cannot discard.
+  view.files = [fileA];
+  view.file = "a.txt";
+  view.rowsFingerprint = "fp-a";
+  for (const scope of ["branch", "commit", "pr"]) {
+    view.source = scope;
+    assert.equal(view.canDiscardAll(), false);
+    assert.equal(view.canDiscardFile(fileA), false);
+  }
+});
+
+test("discardChanges requires the discard-changes capability on remote helpers", async () => {
+  const { client, calls } = await remoteClient({ vps: { helper: "/home/vps/.local/share/herdr-codewalker/backend.py", capabilities: ["discard-changes"], revision: 2 } });
+  const context = { on: "vps", root: "/checkout", reviewId: "review-a", revision: 2 };
+  await client.discardChanges(context, { all: true, snapshotId: "snap-1" });
+  const call = calls.find(entry => entry.args.includes("discard"));
+  assert.ok(call && call.on === "vps");
+  const payload = JSON.parse(call.args[call.args.indexOf("--data") + 1]);
+  assert.equal(payload.confirmed, true);
+  assert.equal(payload.all, true);
+  assert.equal(payload.snapshotId, "snap-1");
+  const old = await remoteClient({ vps: { helper: "/home/vps/.local/share/herdr-codewalker/backend.py", capabilities: [], revision: 2 } });
+  await assert.rejects(old.client.discardChanges(context, { all: true, snapshotId: "snap-1" }), error => error.code === "remote_helper_outdated");
+  assert.equal(old.calls.some(entry => entry.args.includes("discard")), false);
+});

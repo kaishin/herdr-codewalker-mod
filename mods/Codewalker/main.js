@@ -14,7 +14,7 @@ const stop = (_event, cx) => cx.stop_propagation();
 const CACHE_FILES = 24, CACHE_ROWS = 60_000;
 // One last comparison per scope, only for this checkout. Never cache an editor,
 // pending mutation or draft receipt. Cached discussions stay read-only until refreshed.
-const COMPARISON_FIELDS = ["root", "reviewId", "snapshotId", "revision", "branch", "resolvedBase",
+const COMPARISON_FIELDS = ["root", "reviewId", "snapshotId", "revision", "branch", "headOid", "resolvedBase",
   "commitOid", "commitParents", "files", "threads", "note", "file", "rows", "fileNote",
   "rowsSnapshot", "rowsFingerprint", "page", "from", "walkthroughs"];
 // Git's object/log writes never change a review; everything else may.
@@ -197,6 +197,9 @@ export default class Codewalker extends View {
     this.mode = "files";
     this.filter = "active";
     this.clearAttempt = null;
+    this.discardAttempt = null;
+    this.discarding = false;
+    this.headOid = undefined;
     this.hideViewed = false;
     // Show in diff: the row the diff starts at, the thread to place, the card to mark.
     this.from = null;
@@ -380,7 +383,7 @@ export default class Codewalker extends View {
   }
 
   applyCurrentPullRequest(result, cx, current = () => true, refreshComments = false) {
-    if (this.source !== "pr" || !current() || this.saving || this.leaving || this.sending || this.viewing || this.editing?.saving) return;
+    if (this.source !== "pr" || !current() || this.saving || this.leaving || this.sending || this.viewing || this.discarding || this.editing?.saving) return;
     this.outsideWorktree = false;
     const { branch, pr } = result;
     const samePR = pr?.url === this.pullRequest?.url;
@@ -462,6 +465,7 @@ export default class Codewalker extends View {
     this.snapshotId = review.snapshotId;
     this.revision = review.revision;
     this.branch = review.branch;
+    this.headOid = review.headOid ?? null;
     this.resolvedBase = review.baseOid;
     if (this.source === "commit") {
       this.commitOid = review.commitOid;
@@ -582,7 +586,7 @@ export default class Codewalker extends View {
   setViewed(viewed, cx) {
     const file = this.files.find(file => file.path === this.file);
     if (this.cachedComparison || !file || !this.rowsFingerprint || file.diffFingerprint !== this.rowsFingerprint
-        || this.pendingFile || this.viewing || this.saving || this.leaving || this.postAttempt) return;
+        || this.pendingFile || this.viewing || this.saving || this.leaving || this.discarding || this.postAttempt) return;
     const context = this.context(), version = this.contextVersion;
     const attempt = { path: file.path, fingerprint: this.rowsFingerprint, viewed };
     this.viewing = attempt;
@@ -628,7 +632,7 @@ export default class Codewalker extends View {
   viewedBox(file) {
     const t = theme(), checked = file.viewed === true;
     const enabled = !this.cachedComparison && Boolean(this.rowsFingerprint) && file.diffFingerprint === this.rowsFingerprint
-      && !this.pendingFile && !this.viewing && !this.saving && !this.leaving && !this.postAttempt;
+      && !this.pendingFile && !this.viewing && !this.saving && !this.leaving && !this.discarding && !this.postAttempt;
     const hint = !file.diffFingerprint ? "This change has no reliable content fingerprint"
       : "Mark this version of the file as viewed; new changes clear the mark";
     return div().id("viewed-tip").flex_none().tooltip(hint).child(Checkbox.new("file-viewed").checked(checked).disabled(!enabled)
@@ -732,7 +736,7 @@ export default class Codewalker extends View {
   }
 
   applySource(source, cx, { resolveCommit = true, value } = {}) {
-    if (this.saving || this.leaving || this.sending || this.viewing || this.editing?.saving) return;
+    if (this.saving || this.leaving || this.sending || this.viewing || this.discarding || this.editing?.saving) return;
     const base = source === "branch" ? value ?? this.baseInput.value().trim() : this.base;
     const commit = source === "commit" ? value ?? this.commitInput.value().trim() : this.commitRef;
     if (source === "commit" && !commit) { this.error = "Enter a commit SHA or ref."; cx.notify(); return; }
@@ -801,6 +805,7 @@ export default class Codewalker extends View {
     this.walkthroughs = [];
     this.walkthroughConfirm = null;
     this.note = this.fileNote = this.branch = this.resolvedBase = null;
+    this.headOid = undefined;
     this.page = 0;
     this.from = null;
     this.jumpTo = null;
@@ -808,6 +813,8 @@ export default class Codewalker extends View {
     this.editing = null;
     this.confirmDelete = null;
     this.clearAttempt = null;
+    this.discardAttempt = null;
+    this.discarding = false;
     this.filter = "active";
     this.editor.set_value("");
     this.hoverRow = null;
@@ -841,6 +848,7 @@ export default class Codewalker extends View {
   pickFile(path, cx) {
     this.withSavedDraft(cx, cx => {
       this.focusThread = null;
+      this.discardAttempt = null;
       this.intent = null;
       this.composer.set_value("");
       this.open(path, cx);
@@ -906,7 +914,7 @@ export default class Codewalker extends View {
   }
 
   canAnchor() {
-    return !(this.cachedComparison || this.saving || this.leaving || this.postAttempt || this.pendingFile);
+    return !(this.cachedComparison || this.saving || this.leaving || this.discarding || this.postAttempt || this.pendingFile);
   }
 
   selectAnchor(anchor, extend, cx) {
@@ -1257,7 +1265,7 @@ export default class Codewalker extends View {
   }
 
   setStatus(thread, cx) {
-    if (this.cachedComparison || this.saving || this.clearAttempt) return;
+    if (this.cachedComparison || this.saving || this.discarding || this.clearAttempt) return;
     const context = this.context(), version = this.contextVersion;
     const status = thread.status === "resolved" ? "open" : "resolved";
     this.saving = true;
@@ -1280,7 +1288,7 @@ export default class Codewalker extends View {
   // Clearing is deliberate, review-wide, and never runs as part of resolving.
   // A lost answer retries this exact command; a conflict needs fresh confirmation.
   clearHistory(cx) {
-    if (this.cachedComparison || this.saving || this.sending || this.leaving || this.viewing || this.postAttempt || !this.reviewId) return;
+    if (this.cachedComparison || this.saving || this.sending || this.leaving || this.viewing || this.discarding || this.postAttempt || !this.reviewId) return;
     if (this.intent || this.editing) { this.error = "Close the composer or finish editing before clearing history. Saved drafts are kept."; cx.notify(); return; }
     if (!this.clearAttempt) {
       this.clearAttempt = { context: this.context(), commandId: newId(), revision: this.revision };
@@ -1318,6 +1326,127 @@ export default class Codewalker extends View {
       } finally { this.saving = false; cx.notify(); }
     });
     cx.notify();
+  }
+
+  canDiscardAll() {
+    return this.source === "uncommitted" && !this.cachedComparison && this.files.length > 0
+      && !this.discarding && !this.saving && !this.sending && !this.leaving && !this.viewing && !this.postAttempt
+      && Boolean(this.reviewId) && Boolean(this.snapshotId);
+  }
+
+  canDiscardFile(file) {
+    return this.source === "uncommitted" && !this.cachedComparison && Boolean(file)
+      && !this.pendingFile && this.file === file.path
+      && (file.diffFingerprint ? file.diffFingerprint === this.rowsFingerprint : !this.rowsSnapshot || this.rowsSnapshot === this.snapshotId)
+      && !this.discarding && !this.saving && !this.sending && !this.leaving && !this.viewing && !this.postAttempt
+      && Boolean(this.reviewId) && Boolean(this.snapshotId);
+  }
+
+  // Two steps: Discard asks inline, the red button reverts the working tree and index.
+  requestDiscard(file, cx) {
+    const all = !file;
+    if (all ? !this.canDiscardAll() : !this.canDiscardFile(file)) return;
+    if (this.editing || (this.intent && this.composer.value().trim())) {
+      this.error = "Close the composer or finish editing before discarding changes. Saved drafts are kept.";
+      cx.notify();
+      return;
+    }
+    if (this.intent) { this.intent = null; this.composer.set_value(""); this.draftStatus = ""; }
+    this.error = null;
+    this.discardAttempt = all
+      ? { all: true, context: this.context(), snapshotId: this.snapshotId, count: this.files.length,
+        untracked: this.files.filter(item => item.rawStatus === "untracked").length, unborn: this.headOid === null }
+      : { all: false, context: this.context(), path: file.path, oldPath: file.oldPath ?? null,
+        rawStatus: file.rawStatus ?? null, status: file.status, snapshotId: this.snapshotId,
+        diffFingerprint: file.diffFingerprint ?? null, unborn: this.headOid === null };
+    cx.notify();
+  }
+
+  confirmDiscard(cx) {
+    const attempt = this.discardAttempt;
+    if (!attempt || this.discarding || this.saving || this.sending || this.leaving || this.viewing || this.postAttempt || this.cachedComparison || this.source !== "uncommitted") return;
+    if (this.editing || (this.intent && this.composer.value().trim())) {
+      this.error = "Close the composer or finish editing before discarding changes. Saved drafts are kept.";
+      cx.notify();
+      return;
+    }
+    if (attempt.all) {
+      if (this.snapshotId !== attempt.snapshotId) {
+        this.discardAttempt = null;
+        this.error = "The working tree changed. Review the updated changes, then choose Discard all again.";
+        cx.notify();
+        return;
+      }
+    } else {
+      const current = this.files.find(item => item.path === attempt.path);
+      if (!current || (attempt.diffFingerprint ? current.diffFingerprint !== attempt.diffFingerprint : this.snapshotId !== attempt.snapshotId)) {
+        this.discardAttempt = null;
+        this.error = "This file changed. Review it, then choose Discard again.";
+        cx.notify();
+        return;
+      }
+    }
+    const version = this.contextVersion;
+    this.discarding = true;
+    this.error = null;
+    cx.spawn(async cx => {
+      try {
+        await this.client.discardChanges(attempt.context, attempt.all
+          ? { all: true, snapshotId: attempt.snapshotId }
+          : { path: attempt.path, snapshotId: attempt.snapshotId, diffFingerprint: attempt.diffFingerprint });
+        if (version !== this.contextVersion || this.discardAttempt !== attempt) return;
+        this.discardAttempt = null;
+        this.cache.clear();
+        this.comparisons.delete("uncommitted");
+        this.comparisons.delete("branch");
+        if (attempt.all) {
+          this.files = [];
+          this.file = this.pendingFile = this.fileNote = this.rowsSnapshot = this.rowsFingerprint = this.snapshotId = null;
+          this.rows = [];
+        } else {
+          this.files = this.files.filter(item => item.path !== attempt.path);
+          if (this.file === attempt.path) {
+            this.file = this.pendingFile = this.fileNote = this.rowsSnapshot = this.rowsFingerprint = null;
+            this.rows = [];
+          }
+        }
+        this.refresh(cx, true);
+      } catch (error) {
+        if (version !== this.contextVersion) return;
+        this.discardAttempt = null;
+        this.error = `Could not discard changes: ${readableError(error)}`;
+        this.refresh(cx, true);
+      } finally {
+        this.discarding = false;
+        cx.notify();
+      }
+    });
+    cx.notify();
+  }
+
+  discardConfirmView(attempt) {
+    const t = theme(), all = attempt.all;
+    const { name } = all ? { name: "" } : splitPath(attempt.path);
+    const isDeleted = attempt.rawStatus === "deleted" || (!attempt.rawStatus && attempt.status === "D");
+    const isRenamed = (attempt.rawStatus === "renamed" || (!attempt.rawStatus && attempt.status === "R")) && Boolean(attempt.oldPath);
+    const isNew = ["untracked", "added", "copied"].includes(attempt.rawStatus) || (!attempt.rawStatus && attempt.status === "A");
+    const detail = all
+      ? (attempt.unborn
+        ? `Discard all ${attempt.count} uncommitted ${attempt.count === 1 ? "file" : "files"}? Every staged and untracked file will be permanently deleted.`
+        : attempt.untracked > 0
+          ? `Discard all ${attempt.count} uncommitted ${attempt.count === 1 ? "change" : "changes"}, including ${attempt.untracked} untracked ${attempt.untracked === 1 ? "file" : "files"}? Staged, unstaged, and untracked changes cannot be recovered.`
+          : `Discard all ${attempt.count} uncommitted ${attempt.count === 1 ? "change" : "changes"}? Staged and unstaged edits will be reset to HEAD and cannot be recovered.`)
+      : isDeleted ? `Restore deleted ${name} from HEAD?`
+      : isRenamed ? `Discard rename of ${attempt.oldPath} → ${attempt.path}? ${attempt.oldPath} will be restored from HEAD and ${attempt.path} deleted.`
+      : isNew ? `Delete ${name}? This new file is not in HEAD and cannot be recovered.`
+      : `Discard uncommitted changes in ${name}? Staged and unstaged edits will be reset to HEAD and cannot be recovered.`;
+    const confirmLabel = this.discarding ? "Discarding…" : all ? "Discard all"
+      : isDeleted ? "Restore file" : isNew ? "Delete file" : "Discard file";
+    return v_flex().id(all ? "discard-all-confirm" : "discard-file-confirm").flex_none().px(14).py(10).gap(8).border_b(1).border_color(t.border).bg(tint(t.ansi1, 0x0d))
+      .child(div().text_size(12).text_color(t.muted).child(detail))
+      .child(h_flex().gap(8).items_center()
+        .child(this.button(all ? "cancel-discard-all" : "cancel-discard-file", "Cancel", cx => { this.discardAttempt = null; cx.notify(); }, { small: true, enabled: !this.discarding }))
+        .child(this.button(all ? "confirm-discard-all" : "confirm-discard-file", confirmLabel, cx => this.confirmDiscard(cx), { small: true, danger: true, icon: ICON.trash, enabled: !this.discarding })));
   }
 
   // Walkthroughs ----------------------------------------------------------
@@ -1407,7 +1536,7 @@ export default class Codewalker extends View {
 
   // In place, from Review's list. Review's comparison comes back on Back.
   openWalkthrough(id, cx) {
-    if (this.saving || this.leaving || this.sending || this.viewing || this.editing?.saving) return;
+    if (this.saving || this.leaving || this.sending || this.viewing || this.discarding || this.editing?.saving) return;
     this.withSavedDraft(cx, cx => {
       this.rememberComparison();
       this.resetContext({ keepComparisons: true });
@@ -1926,6 +2055,7 @@ export default class Codewalker extends View {
     const listRows = Math.max(1, shownFiles.length + retainedPaths.length + draftCount) + (retainedPaths.length ? 1.25 : 0) + (draftCount ? 1.25 : 0) + (historyControl ? 1 : 0);
     const listH = Math.round(Math.min(2 * (78 + listRows * 29), this.isHistory() && this.history.tree ? 280 : Math.max(240, this.height * 0.34)));
 
+    const navW = wide ? sideW : width;
     const navigator = v_flex().flex_none().min_h(0).border_color(t.border)
       .when(wide, el => el.w(sideW).border_r(1))
       .when(!wide, el => el.h_full().w_full())
@@ -1934,7 +2064,11 @@ export default class Codewalker extends View {
         .child(div().text_size(11).text_color(t.dim).child(String(this.files.length)))
         .child(div().flex_1())
         .when(totals.add > 0, el => el.child(div().text_size(11).text_color(t.ansi2).child(`+${totals.add}`)))
-        .when(totals.del > 0, el => el.child(div().text_size(11).text_color(t.ansi1).child(`−${totals.del}`))))
+        .when(totals.del > 0, el => el.child(div().text_size(11).text_color(t.ansi1).child(`−${totals.del}`)))
+        .when(this.source === "uncommitted" && this.files.length > 0 && !this.discardAttempt?.all, el => el.child(
+          this.button("discard-all", navW >= 360 ? "Discard all" : "", cx => this.requestDiscard(null, cx),
+            { small: true, icon: ICON.trash, label: "Discard all uncommitted changes", tooltip: "Discard all uncommitted changes", enabled: this.canDiscardAll() }))))
+      .when(Boolean(this.discardAttempt?.all), el => el.child(this.discardConfirmView(this.discardAttempt)))
       .when(this.files.length > 0, el => el.child(h_flex().h(30).flex_none().px(14).gap(6).items_center()
         .child(div().flex_1().text_size(11).text_color(t.muted).child(`${viewedCount} of ${this.files.length} viewed`))
         .child(this.button("hide-viewed", this.hideViewed ? "Show all" : "Hide viewed", cx => { this.hideViewed = !this.hideViewed; cx.notify(); },
@@ -1964,7 +2098,11 @@ export default class Codewalker extends View {
         .when(current?.additions > 0, el => el.child(div().flex_none().text_size(11).text_color(t.ansi2).child(`+${current.additions}`)))
         .when(current?.deletions > 0, el => el.child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${current.deletions}`)))
         .when(Boolean(current), el => el.child(this.viewedBox(current)))
+        .when(this.source === "uncommitted" && Boolean(current) && !(this.discardAttempt && !this.discardAttempt.all && this.discardAttempt.path === current.path), el => el.child(
+          this.button("discard-file", diffW >= 460 ? "Discard" : "", cx => this.requestDiscard(current, cx),
+            { small: true, icon: ICON.trash, label: `Discard changes in ${current.path}`, tooltip: `Discard uncommitted changes in ${current.path}`, enabled: this.canDiscardFile(current) })))
         .when(diffW >= 760 && !this.intent && !this.pendingFile && this.rows.length > 0, el => el.child(div().flex_none().pl(8).text_size(11).text_color(t.dim).child("Drag across line numbers to comment"))))
+      .when(Boolean(this.discardAttempt && !this.discardAttempt.all && this.discardAttempt.path === selected), el => el.child(this.discardConfirmView(this.discardAttempt)))
       .when(Boolean(this.fileNote), el => el.child(div().flex_none().px(14).py(8).text_size(12).text_color(t.muted).border_b(1).border_color(t.border).child(this.fileNote)))
       // While another file loads, the previous diff stays in place, dimmed and inert.
       .child(v_flex().id(`review-diff-${this.file ?? "empty"}-${visible.start}`).flex_1().min_h(0).overflow_y_scrollbar().pb(16).children(content)
@@ -2010,6 +2148,7 @@ export default class Codewalker extends View {
         if (this.drag) { this.drag = null; cx.notify(); cx.stop_propagation(); }
         else if (this.history.picking || this.history.entry) { this.history.dismiss(); this.handle.focus(); cx.notify(); cx.stop_propagation(); }
         else if (this.clearAttempt && !this.saving) { this.clearAttempt = null; cx.notify(); cx.stop_propagation(); }
+        else if (this.discardAttempt && !this.discarding) { this.discardAttempt = null; cx.notify(); cx.stop_propagation(); }
         else if (this.walkthroughConfirm && !this.saving) { this.walkthroughConfirm = null; cx.notify(); cx.stop_propagation(); }
         else if (this.confirmDelete) { this.confirmDelete = null; cx.notify(); cx.stop_propagation(); }
         else if (this.editing) { this.cancelEdit(cx); cx.stop_propagation(); }
@@ -2023,19 +2162,19 @@ export default class Codewalker extends View {
         .child(this.segments("scope", [["uncommitted", "Uncommitted"], ["history", "History"], ["pr", "Pull request"]], this.isHistory() ? "history" : this.source, (source, cx) => {
           if (source === "history") this.applyHistory(cx);
           else this.applySource(source, cx);
-        }, { compact, disabled: this.outsideWorktree || this.saving || this.leaving, label: (_source, label) => `Compare ${label.toLowerCase()} changes`,
+        }, { compact, disabled: this.outsideWorktree || this.saving || this.leaving || this.discarding, label: (_source, label) => `Compare ${label.toLowerCase()} changes`,
           tooltip: source => source === "history" ? "Choose a branch or commit · no checkout; manual refs are also available"
             : source === "pr" ? "Merge base → selected PR head · no working-tree changes"
             : "HEAD → working tree · staged, unstaged and untracked files" }))
         .child(div().flex_1())
-        .child(this.button("refresh", "", cx => this.refresh(cx), { icon: ICON.refresh, tooltip: this.loading || this.pullRequests.loading ? "Refreshing…" : this.source === "pr" ? "Refresh the current branch’s PR and compare its latest head" : "Refresh", enabled: !this.loading && !this.pullRequests.loading && !this.history.loading && !this.saving }))
+        .child(this.button("refresh", "", cx => this.refresh(cx), { icon: ICON.refresh, tooltip: this.loading || this.pullRequests.loading ? "Refreshing…" : this.source === "pr" ? "Refresh the current branch’s PR and compare its latest head" : "Refresh", enabled: !this.loading && !this.pullRequests.loading && !this.history.loading && !this.saving && !this.discarding }))
         .child(this.button("toggle-discussions", !compact && openCount ? String(openCount) : "", cx => { this.mode = this.mode === "discussions" ? "files" : "discussions"; cx.notify(); },
           { icon: ICON.message, enabled: !this.outsideWorktree, selected: this.mode === "discussions", label: "Discussions", tooltip: this.mode === "discussions" ? "Back to changed files" : `${this.filter === "all" ? "All" : "Active"} discussions · ${openCount} open` }))
         .when(!this.outsideWorktree && (this.walkthroughs.length > 0 || this.mode === "walkthroughs"), el => el.child(this.button("toggle-walkthroughs", !compact && openWalkthroughs ? String(openWalkthroughs) : "", cx => { this.mode = this.mode === "walkthroughs" ? "files" : "walkthroughs"; cx.notify(); },
           { icon: ICON["book-open"], selected: this.mode === "walkthroughs", label: "Walkthroughs", tooltip: this.mode === "walkthroughs" ? "Back to changed files" : `Walkthroughs by agents · ${openWalkthroughs} open` })))
-        .child(this.button("choose-checkout", "", cx => { this.editRoot = !this.editRoot; if (this.editRoot) this.rootInput.focus(); cx.notify(); }, { icon: ICON.folder, tooltip: `${this.on ? `${this.on}: ` : ""}${root || "No checkout"}${this.branch ? ` (${this.branch})` : ""} · Change folder`, selected: this.editRoot, enabled: !this.saving, label: "Change folder" }))
+        .child(this.button("choose-checkout", "", cx => { this.editRoot = !this.editRoot; if (this.editRoot) this.rootInput.focus(); cx.notify(); }, { icon: ICON.folder, tooltip: `${this.on ? `${this.on}: ` : ""}${root || "No checkout"}${this.branch ? ` (${this.branch})` : ""} · Change folder`, selected: this.editRoot, enabled: !this.saving && !this.discarding, label: "Change folder" }))
         .when(!this.outsideWorktree && (this.mode === "send" || sendable(this.visibleThreads()).length > 0 || uncertainCount(this.threads) > 0), el => el.child(this.sendButton()))
-        .when(Boolean(props()?.overlay), el => el.child(this.button("close-review", "", cx => this.withSavedDraft(cx, cx => closeOverlay(props().overlay)), { icon: ICON.x, tooltip: "Close Review · drafts are kept", enabled: !this.saving })))
+        .when(Boolean(props()?.overlay), el => el.child(this.button("close-review", "", cx => this.withSavedDraft(cx, cx => closeOverlay(props().overlay)), { icon: ICON.x, tooltip: "Close Review · drafts are kept", enabled: !this.saving && !this.discarding })))
         .when(Boolean(expansion?.supported), el => el.child(this.button("expand-review", "", cx => this.toggleExpansion(cx), {
           icon: ICON[expansion.expanded ? "minimize-2" : "maximize-2"], tooltip: expandLabel, selected: expansion.expanded,
           enabled: !expansion.restoring && expansion.reason !== "at-max",

@@ -228,8 +228,8 @@ export class ReviewClient {
     const detail = data.file ? fileDetail(data.file) : path ? { path, rows: [], note: RETAINED } : null;
     return {
       machine: data.machine, root: data.context.repoRoot, reviewId: data.context.reviewId, revision: data.context.revision,
-      branch: data.context.branch, storePath: data.context.storePath, snapshotId: data.snapshotId, baseRef: data.baseRef, baseOid: data.baseOid, commitOid: data.commitOid, parentCount: data.parentCount,
-      files: data.files.map(file => ({ ...file, status: STATUS[file.status] ?? file.status })),
+      branch: data.context.branch, headOid: data.context.headOid ?? null, storePath: data.context.storePath, snapshotId: data.snapshotId, baseRef: data.baseRef, baseOid: data.baseOid, commitOid: data.commitOid, parentCount: data.parentCount,
+      files: data.files.map(file => ({ ...file, rawStatus: file.status, status: STATUS[file.status] ?? file.status })),
       threads: data.threads.map(normalizeThread), drafts: humanDrafts(data.drafts), note: data.warnings?.join(" · "), detail,
       // Older helpers have no walkthroughs.
       walkthroughs: data.walkthroughs ?? [],
@@ -311,6 +311,22 @@ export class ReviewClient {
       message: `The helper on ${helper.machine} cannot clear history. Update it manually: ${this.installCommand(helper.machine)}` });
     // Pin the revision the person confirmed, not a newer queued mutation's revision.
     return this.mutation(context, "history-clear", { confirmed: true, expectedRevision: context.revision }, commandId);
+  }
+
+  async discardChanges(context, { all = false, path = null, snapshotId = null, diffFingerprint = null } = {}) {
+    const helper = await this.helperFor(context);
+    if (helper.machine && !helper.capabilities.includes("discard-changes")) throw protocolError({ code: "remote_helper_outdated",
+      message: `The helper on ${helper.machine} cannot discard changes. Update it manually: ${this.installCommand(helper.machine)}` });
+    return this.serialize(async () => {
+      const payload = {
+        reviewId: context.reviewId,
+        actor: HUMAN,
+        confirmed: true,
+        scope: "uncommitted",
+        ...(all ? { all: true, snapshotId } : { path, ...(diffFingerprint ? { diffFingerprint } : { snapshotId }) }),
+      };
+      return this.call(context, "discard", await this.dataArgs(context, JSON.stringify(payload)));
+    });
   }
 
   // Delivery record for Send to agent: "uncertain" before, "sent" after, "none" to clear.

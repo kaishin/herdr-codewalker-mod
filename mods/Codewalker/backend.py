@@ -25,7 +25,8 @@ HELPER_VERSION = 3
 # Optional protocol features a caller may use only when `hello` lists them.
 # "data-parts": repeated --data entries are joined into one mutation JSON.
 # "walkthroughs": agent-written, ordered code walkthroughs with step threads.
-CAPABILITIES = ("data-parts", "history-clear", "pr-comparison", "walkthroughs")
+# "discard-changes": human-confirmed discarding of uncommitted worktree/index changes.
+CAPABILITIES = ("data-parts", "history-clear", "pr-comparison", "walkthroughs", "discard-changes")
 # Store schema; 2 adds messages.reply_requested, 3 adds messages.edited_at and
 # message_edits (earlier bodies), 4 adds deliveries (what was sent to an agent).
 # 5 adds file_views (explicit, per-comparison viewed-file marks).
@@ -364,6 +365,83 @@ class Git:
             return None, ["unreadable", exc.errno]
         finally:
             os.close(fd)
+
+    def verify_head(self):
+        current_branch = self.line(["symbolic-ref", "--quiet", "--short", "HEAD"], optional=True)
+        current_head = self.line(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"], optional=True)
+        if current_branch != self.branch or current_head != self.head:
+            fail("review_conflict", "worktree branch or HEAD changed; reload the pinned review")
+
+    def in_progress_operation(self):
+        git_dir = Path(self.git_dir)
+        for marker in ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "rebase-merge", "rebase-apply"):
+            if (git_dir / marker).exists():
+                return marker
+        return None
+
+    def in_head(self, path):
+        if not self.head:
+            return False
+        record = self.run(["--literal-pathspecs", "ls-tree", "-z", "--full-tree", self.head, "--", path]).stdout.split(b"\0")[0]
+        if not record:
+            return False
+        _, _, name = record.partition(b"\t")
+        return os.fsdecode(name) == path
+
+    def remove_worktree_file(self, path):
+        """Remove one file or symlink in the worktree without following symlinks, then prune empty parents."""
+        relative_path(path)
+        components = PurePosixPath(path).parts
+        fds = [os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)]
+        try:
+            for component in components[:-1]:
+                fds.append(os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fds[-1]))
+            try:
+                os.unlink(components[-1], dir_fd=fds[-1])
+            except FileNotFoundError:
+                pass
+            for depth in range(len(components) - 2, -1, -1):
+                try:
+                    os.rmdir(components[depth], dir_fd=fds[depth])
+                except OSError:
+                    break
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            fail("git_error", f"Could not remove {path}: {exc}")
+        finally:
+            for fd in reversed(fds):
+                os.close(fd)
+
+    def discard_all(self, entries):
+        self.verify_head()
+        if not entries:
+            return []
+        if self.in_progress_operation():
+            fail("git_error", "cannot discard all changes while a Git merge, rebase, cherry-pick, or revert is in progress")
+        if self.head:
+            self.run(["reset", "--hard", "HEAD"])
+        else:
+            self.run(["read-tree", "--empty"])
+        self.run(["clean", "-fd"])
+        return [entry["path"] for entry in entries]
+
+    def discard_file(self, entry):
+        path = relative_path(entry["path"])
+        old_path = relative_path(entry["oldPath"]) if entry.get("oldPath") else None
+        if entry.get("oldMode") == "160000" or entry.get("newMode") == "160000":
+            fail("invalid_request", "submodule changes cannot be discarded from Codewalker", path=path)
+        self.verify_head()
+        if self.in_head(path):
+            self.run(["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", path])
+        else:
+            self.run(["--literal-pathspecs", "rm", "-f", "--cached", "--ignore-unmatch", "--", path])
+            self.remove_worktree_file(path)
+        restored = None
+        if entry["status"] == "renamed" and old_path and self.in_head(old_path):
+            self.run(["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", old_path])
+            restored = old_path
+        return [path], restored
 
     def file_at(self, oid, path):
         """One regular file at a commit, or in the worktree when oid is None."""
@@ -1569,7 +1647,7 @@ def parse_args(argv):
     parser = Parser(description=__doc__)
     parser.add_argument("--repo")
     parser.add_argument("--store")
-    parser.add_argument("command", choices=["hello", "skill", "open", "context", "review", "list", "create", "reply", "resolve", "edit", "delete", "deliver", "file-view", "export", "draft-save", "draft-delete", "history-clear",
+    parser.add_argument("command", choices=["hello", "skill", "open", "context", "review", "list", "create", "reply", "resolve", "edit", "delete", "deliver", "file-view", "export", "draft-save", "draft-delete", "history-clear", "discard",
                                             "walkthroughs", "walkthrough", "walkthrough-create", "walkthrough-append", "walkthrough-update", "walkthrough-delete"])
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--scope", default="uncommitted", choices=["uncommitted", "branch", "commit", "pr"])
@@ -1584,10 +1662,84 @@ def parse_args(argv):
     return parser.parse_args(argv)
 
 
+def parse_data(args):
+    if args.data is None:
+        fail("invalid_request", "mutation requires --data JSON")
+    encoded = "".join(args.data)
+    if len(encoded.encode("utf-8")) > 1_048_576:
+        fail("too_large", "mutation JSON exceeds 1 MiB")
+    try:
+        return json.loads(encoded, parse_constant=lambda value: fail("invalid_request", f"non-JSON constant: {value}"))
+    except (ValueError, RecursionError):
+        fail("invalid_request", "--data is not valid JSON")
+
+
+def discard_changes(git, data):
+    if not isinstance(data, dict):
+        fail("invalid_request", "--data must be one JSON object")
+    allowed = {"reviewId", "actor", "confirmed", "scope", "snapshotId", "all", "path", "diffFingerprint"}
+    if set(data) - allowed:
+        fail("invalid_request", "unknown discard fields", fields=sorted(set(data) - allowed))
+    review_id = text(data.get("reviewId"), "reviewId", 256)
+    if review_id != git.review_id:
+        fail("review_conflict", "worktree or branch changed; reload the pinned review",
+             expectedReviewId=review_id, currentReviewId=git.review_id)
+    actor = actor_data(data.get("actor"))
+    if actor["kind"] != "human" or data.get("confirmed") is not True:
+        fail("invalid_request", "discarding changes requires a human actor and confirmed:true")
+    scope = data.get("scope", "uncommitted")
+    if scope != "uncommitted":
+        fail("invalid_request", "discard only supports uncommitted changes")
+    discard_all = data.get("all", False)
+    if type(discard_all) is not bool:
+        fail("invalid_request", "all must be true or false")
+    has_path = "path" in data and data["path"] is not None
+    if discard_all == has_path:
+        fail("invalid_request", "specify either all:true or a path to discard")
+    if discard_all and data.get("diffFingerprint") is not None:
+        fail("invalid_request", "diffFingerprint cannot be used with all:true")
+    snapshot_id = data.get("snapshotId")
+    if snapshot_id is not None:
+        snapshot_id = text(snapshot_id, "snapshotId")
+    source, _ = git.snapshot("uncommitted")
+    if discard_all:
+        if snapshot_id is None:
+            fail("invalid_request", "snapshotId is required to discard all changes")
+        if snapshot_id != source["snapshotId"]:
+            fail("snapshot_conflict", "working tree changed; refresh and review changes before discarding",
+                 snapshotId=source["snapshotId"])
+        paths = git.discard_all(source["files"])
+        return {"reviewId": git.review_id, "discarded": {"all": True, "paths": paths}}
+    path = relative_path(data.get("path"))
+    entry = next((e for e in source["files"] if e["path"] == path), None)
+    if entry is None:
+        fail("not_found", "file has no uncommitted changes", path=path)
+    given_fp = data.get("diffFingerprint")
+    if entry["diffFingerprint"]:
+        if given_fp is None:
+            fail("invalid_request", "diffFingerprint is required for this file")
+        given_fp = text(given_fp, "diffFingerprint")
+        if given_fp != entry["diffFingerprint"]:
+            fail("snapshot_conflict", "this file changed; refresh before discarding", path=path)
+    else:
+        if snapshot_id is None:
+            fail("invalid_request", "snapshotId is required when a file has no diffFingerprint")
+        if snapshot_id != source["snapshotId"]:
+            fail("snapshot_conflict", "working tree changed; refresh before discarding",
+                 snapshotId=source["snapshotId"])
+    paths, restored = git.discard_file(entry)
+    result = {"all": False, "paths": paths}
+    if restored is not None:
+        result["restoredPath"] = restored
+    return {"reviewId": git.review_id, "discarded": result}
+
+
 def execute(args):
     if args.repo is None:
         fail("invalid_request", "--repo is required")
     git = Git(args.repo)
+    if args.command == "discard":
+        return discard_changes(git, parse_data(args))
     store = Store(git, args.store)
     try:
         if args.command == "context":
@@ -1616,16 +1768,7 @@ def execute(args):
             if args.command == "export":
                 listing["text"] = export_text(listing)
             return listing
-        if args.data is None:
-            fail("invalid_request", "mutation requires --data JSON")
-        encoded = "".join(args.data)
-        if len(encoded.encode("utf-8")) > 1_048_576:
-            fail("too_large", "mutation JSON exceeds 1 MiB")
-        try:
-            data = json.loads(encoded, parse_constant=lambda value: fail("invalid_request", f"non-JSON constant: {value}"))
-        except (ValueError, RecursionError):
-            fail("invalid_request", "--data is not valid JSON")
-        return store.mutate(args.command, data)
+        return store.mutate(args.command, parse_data(args))
     finally:
         store.close()
 

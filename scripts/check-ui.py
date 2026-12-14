@@ -195,6 +195,8 @@ def main():
         history = listing + ' this.filter = "all"; this.intent = null;'
         clearing = history + ' this.clearAttempt = {context:this.context(), commandId:"clear-fixture", revision:this.revision};'
         uncertain = clearing + ' this.clearAttempt.uncertain = true;'
+        discard_all = 'this.width = 368; this.height = 900; this.discardAttempt = {all:true, context:this.context(), snapshotId:this.snapshotId, count:1, untracked:0, unborn:false};'
+        discard_file = 'this.discardAttempt = {all:false, context:this.context(), path:this.file, oldPath:null, rawStatus:"modified", status:"M", snapshotId:this.snapshotId, diffFingerprint:this.rowsFingerprint, unborn:false};'
         editing = 'this.editing = {id:"synthetic-human", body:"Synthetic fixture: why change this value?", commandId:"c"}; this.editor.set_value(this.editing.body);'
         deleting = 'this.confirmDelete = "synthetic-human";'
         sending = 'this.width = 368; this.height = 900; this.mode = "send";'
@@ -239,14 +241,14 @@ def main():
         pr_error = pr_idle + ' this.error = "Sign in to GitHub CLI";'
         pr_empty_states = (no_pr, detached, no_remote, pr_idle, pr_loading, pr_error)
         variants = (("null", tree), ("null", picker), ("null", tree_wide), ("null", tree_error), ("null", pr), ("null", pr_merged), ("null", pr_description), ("null", pr_description_wide), ("null", pr_comments),
-                    *(("null", state) for state in pr_empty_states), ("null", expandable), ("null", expanded), ("null", cached), ("null", ""), ('"src/other.py"', ""), ("null", hover), ("null", docked), ("null", listing), ("null", history), ("null", clearing), ("null", uncertain), ("null", editing), ("null", deleting), ("null", sending), ("null", viewed), ("null", hidden), ("null", branch), ("null", commit), ("null", remote), ("null", unfolded), ("null", inside), ("null", crowded))
+                    *(("null", state) for state in pr_empty_states), ("null", expandable), ("null", expanded), ("null", cached), ("null", ""), ('"src/other.py"', ""), ("null", hover), ("null", docked), ("null", listing), ("null", history), ("null", clearing), ("null", uncertain), ("null", discard_all), ("null", discard_file), ("null", editing), ("null", deleting), ("null", sending), ("null", viewed), ("null", hidden), ("null", branch), ("null", commit), ("null", remote), ("null", unfolded), ("null", inside), ("null", crowded))
         for pending, extra in variants:
             (destination / "main.js").write_text(FIXTURE.replace("PENDING", pending).replace("EXTRA", extra))
             result = subprocess.run(["herdr-app", "check", str(destination), "--print-spec"],
                                     capture_output=True, text=True)
             assert result.returncode == 0, (extra, result.stderr)
             spec = result.stdout
-            narrow = extra in (tree, picker, tree_error, pr, pr_merged, expandable, docked, viewed, hidden, branch, commit, cached, remote, unfolded, inside, crowded)
+            narrow = extra in (tree, picker, tree_error, pr, pr_merged, expandable, docked, discard_all, viewed, hidden, branch, commit, cached, remote, unfolded, inside, crowded)
             if extra in pr_empty_states:
                 assert 'Button "scope-pr"' in spec, "PR remains a top comparison tab"
                 assert ':id[Str("review-diff-' not in spec and ':id[Str("pr-description-' not in spec, "A branch without an open PR has no comparison or metadata"
@@ -354,6 +356,9 @@ def main():
                 assert ':disabled[Bool(true)]' in checkbox, "Cached Viewed state is read-only until revalidated"
                 resolve = next(line for line in lines if 'Button "status-synthetic-thread"' in line)
                 assert ':disabled[Bool(true)]' in resolve, "Cached discussions cannot be mutated before revalidation"
+                for name in ("discard-all", "discard-file"):
+                    btn = next(line for line in lines if f'Button "{name}"' in line)
+                    assert ':disabled[Bool(true)]' in btn, "Cached uncommitted diffs cannot be discarded before revalidation"
                 assert "WARN" not in warnings(result.stderr), result.stderr
                 print(warnings(result.stderr).strip())
                 continue
@@ -389,6 +394,11 @@ def main():
                 print(warnings(result.stderr).strip())
                 continue
             assert ('Checkbox "file-viewed"' in spec) == (pending == "null"), "Loaded changed files offer an explicit Viewed checkbox"
+            uncommitted_files = extra not in (tree, picker, tree_wide, tree_error, branch, commit, pr, pr_merged)
+            assert ('Button "discard-all"' in spec) == (uncommitted_files and extra != discard_all), "Only uncommitted scope offers Discard all, hidden while confirming"
+            assert ('Button "discard-file"' in spec) == (uncommitted_files and pending == "null" and extra != discard_file), "Only a loaded uncommitted file offers per-file Discard"
+            assert (':id[Str("discard-all-confirm")]' in spec and 'Button "confirm-discard-all"' in spec and 'Button "cancel-discard-all"' in spec) == (extra == discard_all), "Discard all asks inline before reverting"
+            assert (':id[Str("discard-file-confirm")]' in spec and 'Button "confirm-discard-file"' in spec and 'Button "cancel-discard-file"' in spec) == (extra == discard_file), "Per-file discard asks inline before reverting"
             assert 'Button "hide-viewed"' in spec, "The file list offers a reversible viewed filter"
             assert ('"1 of 1 viewed"' in spec) == (extra in (viewed, hidden)), "Progress reflects the saved marks"
             assert ('"All files viewed."' in spec) == (extra == hidden), "A filtered-empty list explains how it became empty"

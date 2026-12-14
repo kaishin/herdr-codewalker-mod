@@ -989,7 +989,100 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(read["author"]["name"], "Test agent")
         hello = json.loads(subprocess.run([sys.executable, str(HELPER), "hello", "--json"], capture_output=True, text=True).stdout)["data"]
         self.assertIn("walkthroughs", hello["capabilities"])
+        self.assertIn("discard-changes", hello["capabilities"])
         self.assertEqual(hello["helperVersion"], 3)
+
+    def test_discard_all_resets_staged_unstaged_and_untracked_while_preserving_ignored_and_discussions(self):
+        created, _ = self.create()
+        (self.root / "staged.txt").write_text("new staged\n", encoding="utf-8")
+        self.git("add", "staged.txt")
+        (self.root / "dir").mkdir()
+        (self.root / "dir" / "untracked.txt").write_text("new untracked\n", encoding="utf-8")
+        (self.root / "ignored.txt").write_text("keep ignored\n", encoding="utf-8")
+        review = self.cli("review")
+        self.assertEqual({f["path"] for f in review["files"]}, {"a.txt", "staged.txt", "dir/untracked.txt"})
+        # Reject agent, unconfirmed, non-uncommitted scope, and stale snapshot.
+        self.cli("discard", data={"actor": AGENT, "confirmed": True, "all": True, "snapshotId": review["snapshotId"]}, error="invalid_request")
+        self.cli("discard", data={"actor": HUMAN, "confirmed": False, "all": True, "snapshotId": review["snapshotId"]}, error="invalid_request")
+        self.cli("discard", data={"actor": HUMAN, "confirmed": True, "scope": "branch", "all": True, "snapshotId": review["snapshotId"]}, error="invalid_request")
+        self.cli("discard", data={"actor": HUMAN, "confirmed": True, "all": True, "snapshotId": "snapshot_stale"}, error="snapshot_conflict")
+        self.cli("discard", data={"reviewId": "review_other", "actor": HUMAN, "confirmed": True, "all": True, "snapshotId": review["snapshotId"]}, error="review_conflict")
+        store_before = self.store.read_bytes()
+        result = self.cli("discard", data={"actor": HUMAN, "confirmed": True, "all": True, "snapshotId": review["snapshotId"]})
+        self.assertTrue(result["discarded"]["all"])
+        self.assertEqual(set(result["discarded"]["paths"]), {"a.txt", "staged.txt", "dir/untracked.txt"})
+        self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "one\ntwo\nthree\n")
+        self.assertFalse((self.root / "staged.txt").exists())
+        self.assertFalse((self.root / "dir").exists())
+        self.assertEqual((self.root / "ignored.txt").read_text(encoding="utf-8"), "keep ignored\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        self.assertEqual(self.store.read_bytes(), store_before, "discarding Git changes never touches the review store")
+        self.assertEqual(self.cli("list")["threads"][0]["id"], created["thread"]["id"])
+
+    def test_discard_file_handles_modified_deleted_added_untracked_renamed_symlink_and_special_names(self):
+        for name, body in [("del.txt", "gone\n"), ("orig.txt", "rename me\n"), ("[glob]-file.txt", "special\n")]:
+            (self.root / name).write_text(body, encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-qm", "more files")
+        (self.root / "a.txt").write_text("one\nTWO\nthree\n", encoding="utf-8")
+        self.git("rm", "-q", "del.txt")
+        self.git("mv", "orig.txt", "moved.txt")
+        (self.root / "added.txt").write_text("staged new\n", encoding="utf-8")
+        self.git("add", "added.txt")
+        (self.root / "nested").mkdir()
+        (self.root / "nested" / "new.txt").write_text("untracked\n", encoding="utf-8")
+        (self.root / "[glob]-file.txt").write_text("changed\n", encoding="utf-8")
+        outside = Path(self.temp.name) / "outside.txt"
+        outside.write_text("do not delete target\n", encoding="utf-8")
+        (self.root / "link.txt").symlink_to(outside)
+
+        review = self.cli("review")
+        by_path = {f["path"]: f for f in review["files"]}
+        # Stale diffFingerprint rejects per-file discard even when other files are untouched.
+        self.cli("discard", data={"actor": HUMAN, "confirmed": True, "path": "a.txt", "diffFingerprint": "diff_stale"}, error="snapshot_conflict")
+        # Discard each file one by one; unrelated remaining files must not block fingerprinted discards.
+        for path in ("a.txt", "del.txt", "added.txt", "nested/new.txt", "[glob]-file.txt"):
+            res = self.cli("discard", data={"actor": HUMAN, "confirmed": True, "path": path, "diffFingerprint": by_path[path]["diffFingerprint"]})
+            self.assertEqual(res["discarded"], {"all": False, "paths": [path]})
+        res = self.cli("discard", data={"actor": HUMAN, "confirmed": True, "path": "moved.txt", "diffFingerprint": by_path["moved.txt"]["diffFingerprint"]})
+        self.assertEqual(res["discarded"], {"all": False, "paths": ["moved.txt"], "restoredPath": "orig.txt"})
+        # Symlink is unfingerprinted: requires current snapshotId and unlinks only the link, not the target.
+        fresh = self.cli("review")
+        self.assertIsNone(fresh["files"][0]["diffFingerprint"])
+        self.cli("discard", data={"actor": HUMAN, "confirmed": True, "path": "link.txt", "snapshotId": fresh["snapshotId"]})
+        self.assertTrue(outside.exists(), "unlinking a worktree symlink must never touch its target")
+        self.assertFalse((self.root / "link.txt").exists())
+        self.assertFalse((self.root / "nested").exists())
+        self.assertEqual((self.root / "orig.txt").read_text(encoding="utf-8"), "rename me\n")
+        self.assertEqual((self.root / "del.txt").read_text(encoding="utf-8"), "gone\n")
+        self.assertEqual((self.root / "[glob]-file.txt").read_text(encoding="utf-8"), "special\n")
+        self.assertEqual(self.git("status", "--porcelain"), "")
+
+    def test_discard_all_refuses_in_progress_merge_and_handles_unborn_head(self):
+        review = self.changed()
+        marker = self.root / ".git" / "MERGE_HEAD"
+        marker.write_text(self.git("rev-parse", "HEAD") + "\n", encoding="utf-8")
+        try:
+            self.cli("discard", data={"actor": HUMAN, "confirmed": True, "all": True, "snapshotId": review["snapshotId"]}, error="git_error")
+            self.assertEqual((self.root / "a.txt").read_text(encoding="utf-8"), "one\nTWO\nthree\n")
+        finally:
+            marker.unlink()
+
+        unborn = Path(self.temp.name) / "unborn"
+        unborn.mkdir()
+        subprocess.run(["git", "init", "-b", "main"], cwd=unborn, check=True, capture_output=True)
+        (unborn / "staged.txt").write_text("staged\n", encoding="utf-8")
+        subprocess.run(["git", "add", "staged.txt"], cwd=unborn, check=True, capture_output=True)
+        (unborn / "untracked.txt").write_text("untracked\n", encoding="utf-8")
+        def run_unborn(cmd, data=None):
+            argv = [sys.executable, str(HELPER), "--repo", str(unborn), "--store", str(self.store), cmd, "--json"]
+            if data is not None:
+                argv.extend(["--data", json.dumps(data)])
+            return json.loads(subprocess.run(argv, capture_output=True, text=True, check=True).stdout)["data"]
+        rev = run_unborn("review")
+        self.assertIsNone(rev["context"]["headOid"])
+        run_unborn("discard", {"reviewId": rev["context"]["reviewId"], "actor": HUMAN, "confirmed": True, "all": True, "snapshotId": rev["snapshotId"]})
+        self.assertEqual([p.name for p in unborn.iterdir() if p.name != ".git"], [])
 
 if __name__ == "__main__":
     unittest.main()
