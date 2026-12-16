@@ -84,7 +84,7 @@ test("PR comments read all three GitHub collections on the checkout machine, new
   }, { cwd: "/checkout", on: "build" });
   const invalid = client.comments("https://github.example.com/upstream/../pull/42");
   await assert.rejects(invalid, /valid pull request address/);
-  const { top, inline } = await client.comments("https://github.example.com/upstream/queue/pull/42");
+  const { top, inline, items } = await client.comments("https://github.example.com/upstream/queue/pull/42");
   assert.equal(remaining.size, 0);
   assert.deepEqual(top.map(message => [message.id, message.body]), [["comment-8", "Thanks!"], ["review-8", "One question below."]]);
   // queue.js started first but has the latest reply, so it leads; worker.js has the oldest activity.
@@ -92,6 +92,10 @@ test("PR comments read all three GitHub collections on the checkout machine, new
     ["src/queue.js", 20, 24, "Outdated line"], ["src/config.js", null, null, "File comment"], ["src/worker.js", null, 7, null],
   ]);
   assert.deepEqual(inline.map(thread => thread.messages.map(message => message.body)), [["Check the ID.", "Done."], ["Reply to a deleted comment."], ["Rename this."]]);
+  // Mixed timeline interleaves inline threads (by latest reply) and conversation comments newest first.
+  assert.deepEqual(items.map(entry => entry.kind === "inline" ? entry.thread.path : entry.message.id), [
+    "src/queue.js", "src/config.js", "comment-8", "src/worker.js", "review-8",
+  ]);
 });
 
 test("an error after successful discovery cannot select the non-worktree state", async () => {

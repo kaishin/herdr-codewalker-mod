@@ -156,13 +156,13 @@ export default class Preview extends Codewalker {
       };
       if (scene === "pr-long-description") this.pullRequest.body += "\n\n## Review notes\n\n" + Array.from({length: 24}, (_, i) => `### Case ${i + 1}\n\nA retried job keeps its original ID. Workers must not insert it twice. Check the unique-key path and the failure case.`).join("\n\n");
       if (this.pullRequest) {
-        const url = this.pullRequest.url, createdAt = "2026-01-02T10:00:00Z";
+        const url = this.pullRequest.url;
         const data = {
-          top: [{ id: "comment-1", author: "morgan", createdAt, url: `${url}#issuecomment-1`, body: "Does this handle two workers retrying at the same time?" },
-            { id: "review-2", author: "avery", createdAt, review: "Approved", url: `${url}#pullrequestreview-2`, body: "Yes. The unique constraint makes both attempts use the **same job ID**." }],
+          top: [{ id: "comment-1", author: "morgan", createdAt: "2026-01-02T09:30:00Z", url: `${url}#issuecomment-1`, body: "Does this handle two workers retrying at the same time?" },
+            { id: "review-2", author: "avery", createdAt: "2026-01-02T10:00:00Z", review: "Approved", url: `${url}#pullrequestreview-2`, body: "Yes. The unique constraint makes both attempts use the **same job ID**." }],
           inline: [{ id: 3, path: "src/queue.ts", start: 42, line: 44, messages: [
-            { id: "inline-3", author: "avery", createdAt, url: `${url}#discussion_r3`, body: "Can we reuse `job.id` here instead of making a new ID?" },
-            { id: "inline-4", author: "morgan", createdAt, url: `${url}#discussion_r4`, body: "Done. The retry now reuses the saved ID." },
+            { id: "inline-3", author: "avery", createdAt: "2026-01-02T09:45:00Z", url: `${url}#discussion_r3`, body: "Can we reuse `job.id` here instead of making a new ID?" },
+            { id: "inline-4", author: "morgan", createdAt: "2026-01-02T10:15:00Z", url: `${url}#discussion_r4`, body: "Done. The retry now reuses the saved ID." },
           ] }],
         };
         this.pullRequests.comments.select(url);

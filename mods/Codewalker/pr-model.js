@@ -57,6 +57,13 @@ function comment(item, kind, review) {
     body: body.slice(0, 12000), shortened: body.length > 12000 || item.body?.length > 12000, review };
 }
 
+export function prCommentTimeline(data) {
+  if (data?.items) return data.items;
+  const inline = (data?.inline ?? []).map(thread => ({ kind: "inline", thread, createdAt: thread.messages.at(-1)?.createdAt ?? "" }));
+  const top = (data?.top ?? []).map(message => ({ kind: "comment", message, createdAt: message.createdAt ?? "" }));
+  return [...inline, ...top].sort(newestFirst);
+}
+
 export function normalizePRComments(conversation, reviews, inline) {
   const top = [...conversation.map(item => comment(item, "comment")),
     ...reviews.filter(item => item.body?.trim() && item.createdAt && item.state !== "PENDING")
@@ -75,9 +82,10 @@ export function normalizePRComments(conversation, reviews, inline) {
     if (item === root) threads.get(id).messages.unshift(message);
     else threads.get(id).messages.push(message);
   }
-  // Newest first: conversation by date, threads by their latest message. A
-  // thread's own messages stay oldest first, so it reads as a conversation.
-  return { top, inline: [...threads.values()].sort((a, b) => newestFirst(a.messages.at(-1), b.messages.at(-1))) };
+  // Newest first across conversation comments and inline threads (by their
+  // latest message). A thread's own messages stay oldest first.
+  const inlineThreads = [...threads.values()].sort((a, b) => newestFirst(a.messages.at(-1), b.messages.at(-1)));
+  return { top, inline: inlineThreads, items: prCommentTimeline({ top, inline: inlineThreads }) };
 }
 
 // Inline code is kept as written; HTML is converted only in the text around it.

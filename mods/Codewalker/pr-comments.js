@@ -3,6 +3,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { theme } from "herdr";
 import { timestamp } from "./model.js";
 import { prBody } from "./pr-body.js";
+import { prCommentTimeline } from "./pr-model.js";
 
 const PAGE = 30;
 const LOAD_TIMEOUT_MS = 30_000;
@@ -15,7 +16,7 @@ export class PullRequestComments {
     this.request?.deadline.cancel();
     this.request = this.data = this.error = null;
     this.url = url;
-    this.limit = { top: PAGE, inline: PAGE };
+    this.limit = PAGE;
   }
 
   load(client, pr, cx, refresh = false) {
@@ -69,34 +70,35 @@ export class PullRequestComments {
         .when(Boolean(data), el => el.child(secondary("Showing the last loaded comments.")))));
     if (this.request || !data && !this.error) root.child(secondary(data ? "Refreshing GitHub comments…" : "Loading GitHub comments…"));
     if (!data) return root;
-    if (!data.top.length && !data.inline.length) return root.child(div().text_size(13).font_semibold().child("No GitHub comments"));
-    const section = (title, count) => v_flex().gap(4).min_w(0)
-      .child(h_flex().gap(6).items_center().child(div().text_size(13).font_semibold().child(title)).child(secondary(String(count))));
-    const more = (key, remaining) => h_flex().pt(4).child(host.button(`more-pr-comments-${key}`, `Show ${Math.min(PAGE, remaining)} more`, cx => {
-      this.limit[key] += PAGE;
-      cx.notify();
-    }, { small: true, tooltip: `Show more ${key === "top" ? "conversation" : "inline"} comments` }));
-    const top = section("Conversation", data.top.length);
-    if (!data.top.length) top.child(secondary("No conversation comments."));
-    for (const message of data.top.slice(0, this.limit.top)) top.child(this.message(host, message).border_t(1).border_color(t.border));
-    if (data.top.length > this.limit.top) top.child(more("top", data.top.length - this.limit.top));
-
-    const inline = section("Inline comments", data.inline.reduce((count, thread) => count + thread.messages.length, 0));
-    let remaining = this.limit.inline, hidden = 0;
-    if (!data.inline.length) inline.child(secondary("No inline comments."));
-    for (const thread of data.inline) {
-      const messages = thread.messages.slice(0, remaining);
+    const items = prCommentTimeline(data);
+    if (!items.length) return root.child(div().text_size(13).font_semibold().child("No GitHub comments"));
+    const total = items.reduce((count, entry) => count + (entry.kind === "inline" ? entry.thread.messages.length : 1), 0);
+    const list = v_flex().gap(4).min_w(0)
+      .child(h_flex().gap(6).items_center().child(div().text_size(13).font_semibold().child("Comments")).child(secondary(String(total))));
+    let remaining = this.limit, hidden = 0;
+    for (const entry of items) {
+      if (entry.kind === "comment") {
+        if (remaining > 0) {
+          remaining--;
+          list.child(this.message(host, entry.message).border_t(1).border_color(t.border));
+        } else hidden++;
+        continue;
+      }
+      const thread = entry.thread, messages = thread.messages.slice(0, remaining);
       remaining -= messages.length;
       hidden += thread.messages.length - messages.length;
       if (!messages.length) continue;
       const lines = thread.line ? `:${thread.start && thread.start !== thread.line ? `${thread.start}–` : ""}${thread.line}` : "";
-      inline.child(v_flex().id(`pr-inline-${thread.id}`).min_w(0).gap(3).border_t(1).border_color(t.border).pt(7)
+      list.child(v_flex().id(`pr-inline-${thread.id}`).min_w(0).gap(3).border_t(1).border_color(t.border).pt(7)
         .child(h_flex().min_w(0).flex_wrap().gap(6).items_center()
           .child(div().min_w(0).text_size(11).font_semibold().child(`${thread.path}${lines}`))
           .when(Boolean(thread.note), el => el.child(secondary(thread.note))))
         .children(messages.map((message, index) => this.message(host, message).when(index > 0, el => el.pl(12)))));
     }
-    if (hidden) inline.child(more("inline", hidden));
-    return root.child(top).child(inline);
+    if (hidden) list.child(h_flex().pt(4).child(host.button("more-pr-comments", `Show ${Math.min(PAGE, hidden)} more`, cx => {
+      this.limit += PAGE;
+      cx.notify();
+    }, { small: true, tooltip: "Show more comments" })));
+    return root.child(list);
   }
 }

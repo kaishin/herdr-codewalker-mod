@@ -227,10 +227,10 @@ def main():
           this.pullRequests.comments.select(this.pullRequest.url);
           const url = this.pullRequest.url;
           this.pullRequests.comments.data = {
-            top: [{id:"comment-1",author:"example",body:"A top-level question\\n```swift\\nlet retries = 3 // cap\\n```\\nAfter the code",url:`${url}#issuecomment-1`}],
+            top: [{id:"comment-1",author:"example",createdAt:"2026-01-02T10:00:00Z",body:"A top-level question\\n```swift\\nlet retries = 3 // cap\\n```\\nAfter the code",url:`${url}#issuecomment-1`}],
             inline: [{id:2,path:"src/queue.py",start:12,line:16,note:"Outdated line",messages:[
-              {id:"inline-2",author:"reviewer",body:"An inline question",url:`${url}#discussion_r2`},
-              {id:"inline-3",author:"example",body:"An inline reply",url:`${url}#discussion_r3`},
+              {id:"inline-2",author:"reviewer",createdAt:"2026-01-02T09:00:00Z",body:"An inline question",url:`${url}#discussion_r2`},
+              {id:"inline-3",author:"example",createdAt:"2026-01-02T11:00:00Z",body:"An inline reply",url:`${url}#discussion_r3`},
             ]}],
           };'''
         no_pr = 'this.width = 300; this.source = "pr"; this.pullRequest = null; this.prHead = null; this.intent = null; this.files = []; this.threads = []; this.rows = []; this.drafts = []; this.pullRequests.previous = {branch:"example-feature",pr:null};'
@@ -288,9 +288,10 @@ def main():
                     scroll = next(line for line in spec.splitlines() if ':id[Str("pr-comments-' in line)
                     assert '.flex_1' in scroll and ':overflow_y_scrollbar' in scroll, "Comments scroll in the full remaining height"
                     assert ':id[Str("review-diff-' not in spec and 'Loading GitHub comments' not in spec
-                    for expected in ('Conversation', 'Inline comments', 'src/queue.py:12–16', 'Outdated line',
+                    for expected in ('Comments', 'src/queue.py:12–16', 'Outdated line',
                                      'A top-level question', 'An inline question', 'An inline reply'):
                         assert expected in spec, expected
+                    assert spec.index('pr-inline-2') < spec.index('pr-comment-comment-1'), "Newer inline threads appear above older conversation comments"
                     assert 'Open reviewer’s comment on GitHub' in spec
                     assert 'Button "pr-comment-body-comment-1-1-copy"' in spec and '"swift"' in spec, "A known-language fence has its label and Copy"
                     assert '"After the code"' in spec or 'After the code' in spec, "Markdown after a fence still renders"
