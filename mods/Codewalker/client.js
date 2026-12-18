@@ -86,16 +86,36 @@ export class ReviewClient {
 
   // The helper that runs for this context: the bundled one here, or the one
   // already installed on the checkout's machine. Never this computer's path there.
-  helperFor(context) {
+  helperFor(context, requiredCapability = null) {
     const on = machineOf(context);
     if (!on) return Promise.resolve({ machine: null, path: this.helper, capabilities: null });
     let found = this.helpers.get(on);
     if (!found) {
-      found = this.probe(on);
+      found = this.probe(on, requiredCapability);
       this.helpers.set(on, found);
       found.catch(() => { if (this.helpers.get(on) === found) this.helpers.delete(on); });
     }
     return found;
+  }
+
+  async requireCapability(context, capability, action) {
+    const on = machineOf(context);
+    if (!on) return null;
+    const hadCached = this.helpers.has(on);
+    let helper = await this.helperFor(context, capability);
+    if (helper.capabilities.includes(capability)) return helper;
+    // The cached helper may predate a manual update, or another installed helper on
+    // that machine (for example its own Codewalker mod) may support this capability.
+    if (hadCached) {
+      const reprobe = this.probe(on, capability);
+      this.helpers.set(on, reprobe);
+      reprobe.catch(() => { if (this.helpers.get(on) === reprobe) this.helpers.delete(on); });
+      helper = await reprobe;
+      if (helper.capabilities.includes(capability)) return helper;
+    }
+    throw protocolError({ code: "remote_helper_outdated",
+      details: { machine: on, path: helper.path, capability, install: this.installCommand(on) },
+      message: `The helper on ${on} cannot ${action}. Update it manually: ${this.installCommand(on)}` });
   }
 
   async hello(path, on) {
@@ -104,8 +124,8 @@ export class ReviewClient {
     catch { return { result, response: null }; }
   }
 
-  async probe(on) {
-    let outdated = null, problem = null;
+  async probe(on, requiredCapability = null) {
+    let fallback = null, outdated = null, problem = null;
     for (const candidate of REMOTE_HELPERS) {
       let answer;
       // exec rejects when the program cannot start there: no Python, or no connection.
@@ -117,13 +137,22 @@ export class ReviewClient {
       const { result, response } = answer, data = response?.data;
       if (response?.ok && response.protocolVersion === 1 && typeof data?.helper === "string" && data.helperVersion >= HELPER_MIN) {
         if (!data.git) throw protocolError({ code: "remote_git_missing", details: { machine: on }, message: `Git is not installed on ${on}, or not on the PATH that Herdr uses there.` });
-        this.paths.set(on, data.helper);
-        return { machine: on, path: data.helper, capabilities: data.capabilities ?? [], storePath: data.storePath, helperVersion: data.helperVersion };
+        const found = { machine: on, path: data.helper, capabilities: data.capabilities ?? [], storePath: data.storePath, helperVersion: data.helperVersion };
+        if (!requiredCapability || found.capabilities.includes(requiredCapability)) {
+          this.paths.set(on, found.path);
+          return found;
+        }
+        fallback ??= found;
+        continue;
       }
       if (response?.error?.code === "unsupported_python") throw protocolError({ code: "remote_python_unsupported", details: { machine: on }, message: `${response.error.message} (${on} has ${response.error.details?.python ?? "an older version"}).` });
       // A JSON answer that is not a current hello is an older or newer helper.
       if (response) outdated ??= candidate;
       else if (!/can't open file|No such file/i.test(result.stderr ?? "")) problem ||= result.stderr || result.stdout;
+    }
+    if (fallback) {
+      this.paths.set(on, fallback.path);
+      return fallback;
     }
     if (outdated) throw protocolError({ code: "remote_helper_outdated", details: { machine: on, path: outdated, install: this.installCommand(on) },
       message: `The review helper on ${on} (~/${outdated}) is from another Codewalker version. Review does not change it. Put a current helper there from this computer: ${this.installCommand(on)}` });
@@ -160,9 +189,10 @@ export class ReviewClient {
   }
 
   async invoke(context, command, args) {
-    const on = machineOf(context), helper = await this.helperFor(context);
-    if (context.source === "pr" && helper.machine && !helper.capabilities.includes("pr-comparison")) throw protocolError({ code: "remote_helper_outdated",
-      message: `The helper on ${helper.machine} cannot compare pull requests. Update it manually: ${this.installCommand(helper.machine)}` });
+    const on = machineOf(context);
+    const helper = context.source === "pr" && on
+      ? await this.requireCapability(context, "pr-comparison", "compare pull requests")
+      : await this.helperFor(context);
     const argv = [helper.path, "--repo", context.root];
     // The store override is a path on this computer; another machine keeps its own store.
     if (this.store && !on) argv.push("--store", this.store);
@@ -306,18 +336,14 @@ export class ReviewClient {
   }
 
   async clearHistory(context, commandId) {
-    const helper = await this.helperFor(context);
-    if (helper.machine && !helper.capabilities.includes("history-clear")) throw protocolError({ code: "remote_helper_outdated",
-      message: `The helper on ${helper.machine} cannot clear history. Update it manually: ${this.installCommand(helper.machine)}` });
+    await this.requireCapability(context, "history-clear", "clear history");
     // Pin the revision the person confirmed, not a newer queued mutation's revision.
     return this.mutation(context, "history-clear", { confirmed: true, expectedRevision: context.revision }, commandId);
   }
 
-  async discardChanges(context, { all = false, path = null, snapshotId = null, diffFingerprint = null } = {}) {
-    const helper = await this.helperFor(context);
-    if (helper.machine && !helper.capabilities.includes("discard-changes")) throw protocolError({ code: "remote_helper_outdated",
-      message: `The helper on ${helper.machine} cannot discard changes. Update it manually: ${this.installCommand(helper.machine)}` });
+  discardChanges(context, { all = false, path = null, snapshotId = null, diffFingerprint = null } = {}) {
     return this.serialize(async () => {
+      await this.requireCapability(context, "discard-changes", "discard changes");
       const payload = {
         reviewId: context.reviewId,
         actor: HUMAN,
@@ -340,10 +366,8 @@ export class ReviewClient {
   }
 
   // Walkthroughs need a helper with the "walkthroughs" capability on another machine.
-  async requireWalkthroughs(context) {
-    const helper = await this.helperFor(context);
-    if (helper.machine && !helper.capabilities.includes("walkthroughs")) throw protocolError({ code: "remote_helper_outdated",
-      message: `The helper on ${helper.machine} cannot show walkthroughs. Update it manually: ${this.installCommand(helper.machine)}` });
+  requireWalkthroughs(context) {
+    return this.requireCapability(context, "walkthroughs", "show walkthroughs");
   }
 
   // One walkthrough with its steps, frozen rows and step threads. A read: not queued behind writes.

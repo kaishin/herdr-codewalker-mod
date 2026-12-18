@@ -215,6 +215,8 @@ export default class Codewalker extends View {
     this.loading = false;
     this.saving = false;
     this.draftStatus = "";
+    this.error = null;
+    this.readError = null;
     this.contextVersion = 0;
     this.handle = cx.focus_handle();
     this.client = new ReviewClient({ helper: p.helper ?? `${appHome()}/mods/Codewalker/backend.py` });
@@ -362,11 +364,24 @@ export default class Codewalker extends View {
     return { root: this.outsideWorktree ? this.folder : this.root ?? this.folder, on: this.on, source: this.source, ...(this.source === "pr" ? { prBranch: this.prBranch } : {}), baseRef: this.source === "pr" ? this.prBase : this.base || undefined, commitRef: this.source === "pr" ? this.prHead : this.commitOid ?? this.commitRef, reviewId: this.reviewId, snapshotId: this.snapshotId, revision: this.revision };
   }
 
+  setReadError(error) {
+    this.error = this.readError = error;
+  }
+
+  clearReadError() {
+    if (this.readError !== null && this.error === this.readError) this.error = null;
+    this.readError = null;
+  }
+
+  clearError() {
+    this.error = this.readError = null;
+  }
+
   // Remote helpers from before the structured reason used this exact message.
   classifyReadFailure(error) {
     this.outsideWorktree = error.code === "not_worktree" || (error.code === "not_repository" &&
       (error.details?.reason === "not_worktree" || (!error.details?.reason && error.message === "folder is not inside a Git worktree")));
-    if (this.outsideWorktree) this.error = null;
+    if (this.outsideWorktree) this.clearError();
     return this.outsideWorktree;
   }
 
@@ -395,7 +410,8 @@ export default class Codewalker extends View {
       if (this.mode === "files" && this.prTab === "comments") comments.load(client, pr, cx, refreshComments);
     };
     if (samePR && branch === this.prBranch && (pr?.headRefOid ?? null) === this.prHead && (pr?.baseRefOid ?? null) === this.prBase) {
-      this.error = null;
+      if (refreshComments) this.clearError();
+      else this.clearReadError();
       updatePR(cx);
       this.read(cx);
       return;
@@ -421,7 +437,7 @@ export default class Codewalker extends View {
     if (this.walkthroughId) { this.readWalkthrough(cx, { quiet, retry }); return; }
     if (!this.folder || (this.source === "pr" && !this.prHead)) return;
     const want = { path: path === undefined ? this.pendingFile ?? this.file : path, quiet, retry, resolveCommit };
-    if (!quiet) { this.loading = true; this.error = null; }
+    if (!quiet) { this.loading = true; this.clearError(); }
     if (this.reading) {
       this.queued = { ...want, quiet: quiet && (this.queued?.quiet ?? true) };
       return;
@@ -437,7 +453,7 @@ export default class Codewalker extends View {
         // A read that began before our own write must not roll discussions back. Retry once.
         if (!this.apply(review, want, cx)) next = { ...want, quiet: true, retry: true };
       } catch (error) {
-        if (version === this.contextVersion && !this.classifyReadFailure(error)) this.error = `${this.cachedComparison ? "Showing the last loaded comparison. Refresh before making changes. " : ""}${readableError(error)}`;
+        if (version === this.contextVersion && !this.classifyReadFailure(error)) this.setReadError(`${this.cachedComparison ? "Showing the last loaded comparison. Refresh before making changes. " : ""}${readableError(error)}`);
       }
       finally {
         if (version === this.contextVersion) {
@@ -477,7 +493,7 @@ export default class Codewalker extends View {
     this.threads = review.threads;
     this.walkthroughs = review.walkthroughs ?? [];
     this.note = review.note;
-    this.error = null;
+    this.clearReadError();
     if (!this.intent && !this.draftsLoaded && review.drafts) {
       // A walkthrough reply draft is restored in its walkthrough, not here.
       this.drafts = review.drafts.filter(draft => !draft.intent?.walkthroughId);
@@ -825,7 +841,7 @@ export default class Codewalker extends View {
     this.drafts = [];
     this.draftsLoaded = false;
     this.draftStatus = "";
-    this.error = null;
+    this.clearError();
   }
 
   withSavedDraft(cx, action) {
@@ -1455,7 +1471,7 @@ export default class Codewalker extends View {
   // replace this view's threads, so Send, resolve, edit and delete work unchanged.
   readWalkthrough(cx, { quiet = true, retry = false } = {}) {
     if (!this.folder || !this.walkthroughId) return;
-    if (!quiet) { this.loading = true; this.error = null; }
+    if (!quiet) { this.loading = true; this.clearError(); }
     if (this.reading) { this.queued = { quiet: quiet && (this.queued?.quiet ?? true) }; return; }
     this.reading = true;
     const version = this.contextVersion, context = this.context(), id = this.walkthroughId;
@@ -1466,7 +1482,7 @@ export default class Codewalker extends View {
         if (version !== this.contextVersion || id !== this.walkthroughId) return;
         if (!this.applyWalkthrough(result, retry, cx)) next = { quiet: true, retry: true };
       } catch (error) {
-        if (version === this.contextVersion && !this.classifyReadFailure(error)) this.error = error.code === "not_found" ? { summary: "This walkthrough is not in this checkout and branch. It may have been deleted. Go back to Review.", diagnostic: error.message } : readableError(error);
+        if (version === this.contextVersion && !this.classifyReadFailure(error)) this.setReadError(error.code === "not_found" ? { summary: "This walkthrough is not in this checkout and branch. It may have been deleted. Go back to Review.", diagnostic: error.message } : readableError(error));
       } finally {
         if (version === this.contextVersion) {
           this.reading = false;
@@ -1493,7 +1509,7 @@ export default class Codewalker extends View {
     this.walkthrough = result.walkthrough;
     this.step = stepIndex(result.walkthrough, shown, this.step);
     this.threads = result.walkthrough.steps.map(step => step.thread);
-    this.error = null;
+    this.clearReadError();
     if (!this.intent && !this.draftsLoaded) { this.drafts = result.drafts; this.draftsLoaded = true; }
     this.watch(cx, result.root, result.storePath);
     return true;
@@ -2201,7 +2217,7 @@ export default class Codewalker extends View {
         .when(this.editRoot && Boolean(this.root), el => el.child(this.button("cancel-root", "Cancel", cx => { this.editRoot = false; cx.notify(); }, { ghost: true })))
         .child(this.button("pin-root", "Open", cx => this.changeRoot(cx), { primary: true, enabled: !this.saving && Boolean(this.rootInput.value().trim()) }))))
       .when(Boolean(this.error), el => el.child(this.errorRow("review-error", this.error.summary ?? this.error, this.error.diagnostic).id("review-error").px(14).py(7).text_size(12).bg(tint(t.blocked, 0x1a)).border_b(1).border_color(t.border)
-        .child(this.button("dismiss-error", "", cx => { this.error = null; cx.notify(); }, { small: true, ghost: true, icon: ICON.x, tooltip: "Dismiss" }))))
+        .child(this.button("dismiss-error", "", cx => { this.clearError(); cx.notify(); }, { small: true, ghost: true, icon: ICON.x, tooltip: "Dismiss" }))))
       .when(Boolean(this.postNotice), el => el.child(this.errorRow("post-error", this.postNotice).px(14).py(7).text_size(11).border_b(1).border_color(t.border)))
       .when(!this.outsideWorktree && Boolean(this.note), el => el.child(div().flex_none().px(14).py(6).text_size(11).text_color(t.muted).border_b(1).border_color(t.border).child(this.note)))
       // Side by side: h_flex centers by default, so stretch both columns or their scroll regions

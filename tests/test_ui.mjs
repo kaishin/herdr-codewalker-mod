@@ -1513,6 +1513,7 @@ test("Clear history requires confirmation of an unchanged review and retries an 
   view.clearHistory(cx);
   await drain();
   assert.equal(view.clearAttempt.uncertain, true);
+  assert.match(view.error, /answer lost/, "clear-history error stays visible after its quiet refresh");
   assert.equal(view.revision, 4);
   view.clearHistory(cx);
   await drain();
@@ -1705,7 +1706,7 @@ test("PR reads and durable comment/viewed writes carry both endpoints; old remot
   }
   const old = await remoteClient({ vps: { helper: "/home/vps/.local/share/herdr-codewalker/backend.py", revision: 0 } });
   await assert.rejects(old.client.review(context), error => error.code === "remote_helper_outdated");
-  assert.equal(old.calls.length, 1, "old helper only receives hello, not an unsupported comparison");
+  assert.ok(old.calls.length > 0 && old.calls.every(call => call.args[1] === "hello"), "old helper only receives hello, not an unsupported comparison");
 });
 
 test("PR tabs save a draft before Description and keep file selection, page and editor state on return", async () => {
@@ -2338,4 +2339,102 @@ test("discardChanges requires the discard-changes capability on remote helpers",
   const old = await remoteClient({ vps: { helper: "/home/vps/.local/share/herdr-codewalker/backend.py", capabilities: [], revision: 2 } });
   await assert.rejects(old.client.discardChanges(context, { all: true, snapshotId: "snap-1" }), error => error.code === "remote_helper_outdated");
   assert.equal(old.calls.some(entry => entry.args.includes("discard")), false);
+});
+
+test("remote capability checks fall back to a newer installed mod helper and pick up manual updates without restart", async () => {
+  const { load } = await modules();
+  const { ReviewClient } = (await load(path.join(root, "mods/Codewalker/client.js"))).namespace;
+  const helpers = {
+    ".local/share/herdr-codewalker/backend.py": { path: "/home/circle/.local/share/herdr-codewalker/backend.py", capabilities: ["data-parts", "history-clear", "pr-comparison", "walkthroughs"] },
+    ".config/herdr-app/mods/Codewalker/backend.py": { path: "/home/circle/.config/herdr-app/mods/Codewalker/backend.py", capabilities: ["data-parts", "history-clear", "pr-comparison", "walkthroughs", "discard-changes"] },
+  };
+  const calls = [];
+  const reply = data => ({ code: 0, stdout: JSON.stringify({ ok: true, protocolVersion: 1, data }), stderr: "" });
+  const execute = async (_cmd, args, options) => {
+    calls.push({ args, on: options?.on ?? null });
+    if (args[1] === "hello") {
+      const entry = helpers[args[0]];
+      if (!entry) return { code: 2, stdout: "", stderr: `python3: can't open file '/home/circle/${args[0]}': [Errno 2] No such file or directory` };
+      return reply({ helper: entry.path, helperVersion: 3, capabilities: entry.capabilities, git: "/usr/bin/git", storePath: "/home/circle/reviews.sqlite3" });
+    }
+    if (args.includes("review")) {
+      return reply({ context: { repoRoot: "/checkout", reviewId: "review-a", revision: 0, branch: "develop", storePath: "/home/circle/reviews.sqlite3" },
+        scope: "uncommitted", snapshotId: "snap-1", files: [], file: null, threads: [], drafts: [] });
+    }
+    return reply({ reviewId: "review-a", discarded: { all: true, paths: ["a.txt"] } });
+  };
+  const client = new ReviewClient({ helper: "/app/mods/Codewalker/backend.py", execute });
+  const context = { on: "circle", root: "/checkout", source: "uncommitted", reviewId: "review-a", revision: 0 };
+
+  // Initial review caches the first installed helper (.local/share).
+  await client.review(context);
+  assert.equal(client.helperPath(context), "/home/circle/.local/share/herdr-codewalker/backend.py");
+
+  // Discard re-probes, finds the mod helper with discard-changes, switches to it, and runs there.
+  await client.discardChanges(context, { all: true, snapshotId: "snap-1" });
+  const discardCall = calls.find(entry => entry.args.includes("discard"));
+  assert.equal(discardCall.args[0], "/home/circle/.config/herdr-app/mods/Codewalker/backend.py");
+  assert.equal(client.helperPath(context), "/home/circle/.config/herdr-app/mods/Codewalker/backend.py");
+
+  // When no helper has the capability yet, updating it manually works on the next try without restart.
+  const onlyOld = { ".local/share/herdr-codewalker/backend.py": { path: "/home/vps/.local/share/herdr-codewalker/backend.py", capabilities: [] } };
+  const client2 = new ReviewClient({ helper: "/app/mods/Codewalker/backend.py", execute: async (_cmd, args) => {
+    if (args[1] === "hello") {
+      const entry = onlyOld[args[0]];
+      if (!entry) return { code: 2, stdout: "", stderr: "No such file" };
+      return reply({ helper: entry.path, helperVersion: 3, capabilities: entry.capabilities, git: "/usr/bin/git", storePath: "/home/vps/reviews.sqlite3" });
+    }
+    return reply({ reviewId: "review-a", discarded: { all: true, paths: ["a.txt"] } });
+  } });
+  const vps = { on: "vps", root: "/checkout", source: "uncommitted", reviewId: "review-a", revision: 0 };
+  await assert.rejects(client2.discardChanges(vps, { all: true, snapshotId: "snap-1" }), error => error.code === "remote_helper_outdated");
+  onlyOld[".local/share/herdr-codewalker/backend.py"].capabilities = ["discard-changes"];
+  const result = await client2.discardChanges(vps, { all: true, snapshotId: "snap-1" });
+  assert.equal(result.discarded.all, true);
+});
+
+test("failed discard keeps its error visible across quiet refreshes until dismissed or refreshed explicitly", async () => {
+  let failRead = false;
+  const fileA = { path: "a.txt", status: "M", rawStatus: "modified", diffFingerprint: "fp-a" };
+  const { view, cx, drain } = await modules({ client: {
+    discardChanges: async () => {
+      const error = new Error("The helper on circle cannot discard changes.");
+      error.code = "remote_helper_outdated";
+      throw error;
+    },
+    review: async () => {
+      if (failRead) throw new Error("transient read failure");
+      return { ...review(), files: [fileA], detail: { path: "a.txt", diffFingerprint: "fp-a", rows: [{ kind: "+", text: "x" }], note: null } };
+    },
+  } });
+  view.intent = null;
+  view.files = [fileA];
+  view.file = "a.txt";
+  view.rowsFingerprint = "fp-a";
+  view.rowsSnapshot = "snapshot-a";
+
+  view.requestDiscard(fileA, cx);
+  view.confirmDiscard(cx);
+  await drain();
+  assert.match(view.error, /Could not discard changes: The helper on circle cannot discard changes\./);
+
+  // Periodic background quiet refresh does not wipe the discard error.
+  view.refresh(cx, true);
+  await drain();
+  assert.match(view.error, /Could not discard changes:/);
+
+  // Explicit Refresh clears the action error.
+  view.refresh(cx);
+  await drain();
+  assert.equal(view.error, null);
+
+  // Read errors still clear automatically once a quiet refresh succeeds.
+  failRead = true;
+  view.refresh(cx, true);
+  await drain();
+  assert.match(view.error, /transient read failure/);
+  failRead = false;
+  view.refresh(cx, true);
+  await drain();
+  assert.equal(view.error, null);
 });

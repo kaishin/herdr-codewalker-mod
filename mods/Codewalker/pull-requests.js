@@ -40,13 +40,14 @@ export class PullRequests {
     this.cancelLookup();
     const token = this.token = { stage: "Starting the lookup" }, client = this.client;
     this.loading = true;
+    if (!quiet) host.clearError();
     // Bound the entire lookup, even if a command on the checkout's machine does not settle.
     token.deadline = cx.timer.after(LOOKUP_TIMEOUT_MS, cx => {
       if (this.token !== token) return;
       this.token = null;
       this.loading = false;
-      host.error = { summary: `Pull request lookup timed out. ${token.stage}. Use Refresh to try again.`,
-        diagnostic: client.where.on ? `Checkout machine: ${client.where.on}` : "Checkout machine: this computer" };
+      host.setReadError({ summary: `Pull request lookup timed out. ${token.stage}. Use Refresh to try again.`,
+        diagnostic: client.where.on ? `Checkout machine: ${client.where.on}` : "Checkout machine: this computer" });
       cx.notify();
     });
     cx.notify();
@@ -60,7 +61,7 @@ export class PullRequests {
           if (host.classifyReadFailure(error)) { this.previous = null; return; }
           const p = error.problem;
           const summary = p ? [p.title, p.detail, p.command, p.raw].filter(Boolean).join(" · ") : error.message;
-          host.error = p?.kind && !p.raw ? { summary, diagnostic: error.message } : summary;
+          host.setReadError(p?.kind && !p.raw ? { summary, diagnostic: error.message } : summary);
         }
       } finally {
         if (this.token === token) {
